@@ -1,3 +1,4 @@
+import hashlib
 import os
 
 from pydantic import BaseModel
@@ -25,6 +26,8 @@ class MergedOntology(BaseModel):
     Merged_Ontology: list[Entity]
     Was_Alignment_Applied: bool
 
+
+_CALL_ATTEMPTS = 3
 
 _MERGED_ONTOLOGY_SCHEMA = MergedOntology.model_json_schema()
 
@@ -112,10 +115,24 @@ def _audit_merge(
         )
 
 
+class SavedAnswer(BaseModel):
+    """One LLM answer, stored so that a run can be repeated without the LLM."""
+
+    request_sha256: str
+    answer: MergedOntology | None  # None: the call failed or its answer did not parse
+
+
 class MergeEnvironmentsModule:
-    def __init__(self, agent, model: str | None = None) -> None:
+    def __init__(
+        self, agent, model: str | None = None, saved_answers: list[SavedAnswer] | None = None
+    ) -> None:
+        """With *saved_answers* no LLM is called: each request takes its stored answer."""
         self._agent = agent
-        self._instruction_len = len(agent.default_options.get("instructions") or "")
+        self._saved = (
+            None if saved_answers is None else {a.request_sha256: a for a in saved_answers}
+        )
+        self.answers: list[SavedAnswer] = []
+        self._instruction_len = len(agent.default_options.get("instructions") or "") if agent else 0
         self.cost_tracker = CostTracker(model)
 
     async def merge(
@@ -136,27 +153,14 @@ class MergeEnvironmentsModule:
             self._instruction_len + len(request),
         )
 
-        # The LLM occasionally returns malformed JSON despite the structured-output
-        # schema (e.g. unterminated strings, truncated responses).  When that happens
-        # agent_framework raises ValueError from response.value access, or pydantic
-        # raises ValidationError on model_validate.  We also defensively catch broader
-        # Exception so a single bad env doesn't crash the whole pipeline.
-        try:
-            response = await self._agent.run(
-                request,
-                options={"response_format": _MERGED_ONTOLOGY_SCHEMA},
-            )
-        except Exception as exc:
-            return self._fallback_merge(merge_environment, idx, exc)
-
-        # Tokens are consumed (and billed) as soon as the call above succeeds,
-        # regardless of whether the response body parses cleanly below.
-        self.cost_tracker.record(idx, response.usage_details)
-
-        try:
-            merged = MergedOntology.model_validate(response.value)
-        except Exception as exc:
-            return self._fallback_merge(merge_environment, idx, exc)
+        sha = hashlib.sha256(request.encode()).hexdigest()
+        if self._saved is not None:
+            merged, failure = self._saved[sha].answer, ValueError("failed in the saved run")
+        else:
+            merged, failure = await self._ask(request, idx)
+        self.answers.append(SavedAnswer(request_sha256=sha, answer=merged))
+        if merged is None:
+            return self._fallback_merge(merge_environment, idx, failure)
 
         log.info("Received %d entities in merged ontology", len(merged.Merged_Ontology))
         if not merged.Was_Alignment_Applied:
@@ -178,9 +182,37 @@ class MergeEnvironmentsModule:
             n_entities=len(merged.Merged_Ontology),
             drop=drop_report,
             was_applied=merged.Was_Alignment_Applied,
-            raw=response.value,
+            raw=merged,
         )
         return merged_graph, drop_report, merged.Was_Alignment_Applied
+
+    async def _ask(self, request: str, idx: int) -> tuple[MergedOntology | None, Exception | None]:
+        """Ask the LLM.  Returns (answer, None) or (None, what went wrong).
+
+        A failed call (no connection, a cut response) says nothing about the model and
+        is repeated.  An answer that breaks the schema despite structured output is the
+        model's failure and is not.
+        """
+        for attempt in range(1, _CALL_ATTEMPTS + 1):
+            try:
+                response = await self._agent.run(
+                    request,
+                    options={"response_format": _MERGED_ONTOLOGY_SCHEMA},
+                )
+                break
+            except Exception as exc:
+                failure = exc
+                log.warning("env %d: call %d/%d failed: %s", idx, attempt, _CALL_ATTEMPTS, exc)
+        else:
+            return None, failure
+
+        # Tokens are consumed (and billed) as soon as the call above succeeds,
+        # regardless of whether the response body parses cleanly below.
+        self.cost_tracker.record(idx, response.usage_details)
+        try:
+            return MergedOntology.model_validate(response.value), None
+        except Exception as exc:
+            return None, exc
 
     @staticmethod
     def _fallback_merge(

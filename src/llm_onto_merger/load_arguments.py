@@ -22,6 +22,7 @@ class LoadedArguments(BaseModel):
     parallel_llm_request_count: int = 4
     model: str | None = None
     run_nonce: str | None = None
+    replay: str | None = None
 
 
 def load_arguments() -> LoadedArguments:
@@ -98,6 +99,14 @@ def load_arguments() -> LoadedArguments:
             "and guarantees independently sampled responses per run."
         ),
     )
+    parser.add_argument(
+        "--replay",
+        default=None,
+        help=(
+            "answers.jsonl of an earlier run with the same inputs, alignment and "
+            "--max-env-chars: use its LLM answers instead of calling the LLM."
+        ),
+    )
     args = parser.parse_args()
 
     # Validation
@@ -109,7 +118,9 @@ def load_arguments() -> LoadedArguments:
             parser.error(f"Path for --{path_attr} is not a file: {path}")
     if args.alignment_file is not None and not os.path.isfile(args.alignment_file):
         parser.error(f"File not found for --alignment-file: {args.alignment_file}")
-    if args.model is not None and not settings.openrouter_api_key:
+    if args.replay is not None and not os.path.isfile(args.replay):
+        parser.error(f"File not found for --replay: {args.replay}")
+    if args.replay is None and args.model is not None and not settings.openrouter_api_key:
         parser.error(
             "--model requires OPENROUTER_API_KEY to be set in .env"
         )
@@ -137,6 +148,7 @@ def load_arguments() -> LoadedArguments:
         parallel_llm_request_count=parallel_llm_request_count,
         model=args.model,
         run_nonce=args.run_nonce,
+        replay=args.replay,
     )
     log.info(
         "Arguments loaded | base: %s | candidate: %s | alignment_tool: %s"

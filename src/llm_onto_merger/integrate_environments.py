@@ -30,6 +30,8 @@ class Integration(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     ontology: Graph
+    # Published URI of every source entity that was merged → its URI in the result.
+    entity_map: dict[str, str]
     pairs: list[PairOutcome]
     # Described entities the LLM left out of its answer, kept with their source description.
     restored: list[str]
@@ -241,8 +243,8 @@ def integrate_environments(
         for i, env in enumerate(environments) for al in env.alignments
     ]
     log.info("New triples: %d kept, dropped: %s", len(kept), report.counts())
-    published = _with_published_names(result, final, raw, renames, environments)
-    return Integration(ontology=published, pairs=pairs, restored=restored, cleaning=report)
+    ontology, entity_map = _with_published_names(result, final, raw, renames, environments)
+    return Integration(ontology=ontology, entity_map=entity_map, pairs=pairs, restored=restored, cleaning=report)
 
 
 def _with_published_names(
@@ -251,9 +253,9 @@ def _with_published_names(
     raw: Graph,
     renames: dict[str, str],
     environments: list[MergeEnvironment],
-) -> Graph:
+) -> tuple[Graph, dict[str, str]]:
     """Undo the label-based renaming of source entities and restore their labels, and
-    record every merged or renamed source entity as an alias of its new name."""
+    record every merged source entity as an alias of its new name."""
     published = {URIRef(new): URIRef(old) for old, new in renames.items()}
 
     def name(node):
@@ -275,4 +277,5 @@ def _with_published_names(
             for member in members:
                 coded = encode(str(member), environments[0].ns_to_code).replace("::", ";;", 1)
                 ontology.add((uri, _ALIAS, Literal(coded)))
-    return ontology
+    merged = {str(m): str(uri) for m, uri in sorted(new_name.items()) if groups[uri] != [uri]}
+    return ontology, merged
