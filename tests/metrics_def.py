@@ -274,7 +274,6 @@ _REGISTRY: dict[str, dict] = {
             "Triple Preservation Ratio = liczba trójek RDF z Onto1 ∪ Onto2 "
             "(porównanie po lokalnych nazwach S/P/O, z normalizacją przez alias LLM) "
             "obecnych w scalonej ontologii / całkowita liczba trójek w Onto1 ∪ Onto2. "
-            "Złożone aksjomaty (restrykcje, unie) liczą się jako jedna trójka, porównywana po treści. "
             "Docelowo = 1.0. Niska wartość = duże straty wiedzy źródłowej wymagające uzasadnienia."
         ),
     },
@@ -353,35 +352,6 @@ def _load_graph(path: str) -> Graph:
     for t in list(g.triples((None, _OWL_DISJOINT_WITH, None))):
         g.remove(t)
     return g
-
-
-def _renamed(g: Graph, renames: dict[str, str]) -> Graph:
-    """Copy of *g* with every URI replaced per *renames* (full old → new URI)."""
-
-    def new(node):
-        return URIRef(renames.get(str(node), node)) if isinstance(node, URIRef) else node
-
-    result = Graph()
-    for s, p, o in g:
-        result.add((new(s), new(p), new(o)))
-    return result
-
-
-def _expression_key(g: Graph, node: BNode, name) -> str:
-    """Key of an anonymous OWL expression that does not depend on blank-node ids.
-
-    *name* maps a URI or literal to its local name.  List members are sorted and
-    rdf:type is skipped, because tools reorder unionOf members and some write
-    the implied type while others do not.
-    """
-
-    def key(o) -> str:
-        return _expression_key(g, o, name) if isinstance(o, BNode) else name(o)
-
-    if (node, RDF.first, None) in g:
-        return f"({' '.join(sorted(key(item) for item in g.items(node)))})"
-    parts = (f"{name(p)} {key(o)}" for p, o in g.predicate_objects(node) if p != RDF.type)
-    return f"[{'; '.join(sorted(parts))}]"
 
 
 def _local(uri: URIRef) -> str:
@@ -662,6 +632,7 @@ def _build_alias_maps(
     onto1_locals: set[str],
     onto2_locals: set[str],
     arom_provenance: dict[str, dict[str, str]] | None = None,
+    relabeling_map: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Build local-name alias maps from the merged graph.
 
@@ -669,7 +640,8 @@ def _build_alias_maps(
       1. LLM merger format — `merged#alias` triples with literal "code;;LocalName"
       2. AROM format — `code_provenance` dict from arom_stats.json (keyed by URI,
          values are {"<ontology_n>": "<local_name>"}).  Passed via arom_provenance.
-      3. CoMerger merged# entities — URI local name encodes two source IDs with
+      3. create_ontology relabeling map (old_local → new_local for rdfs:label renames)
+      4. CoMerger merged# entities — URI local name encodes two source IDs with
          underscores stripped, joined by a single '_':
          e.g. merged#MA0000009_NCIC12472 from MA_0000009 + NCI_C12472.
 
@@ -683,6 +655,14 @@ def _build_alias_maps(
     new_to_source: dict[str, str] = {}
     uri_to_new_local: dict[str, str] = {}
 
+    # Inverse relabeling: new_human_readable → old_coded.
+    # Needed for Format 1: LLM aliases store post-relabeling names (human-readable)
+    # rather than original coded names, so we reverse-map to identify the source ontology.
+    inv_relabeling: dict[str, str] = {}
+    if relabeling_map:
+        for old_coded, new_human in relabeling_map.items():
+            inv_relabeling[new_human] = old_coded
+
     # Format 1: LLM merger (zz::alias / merged#alias triples)
     for s, p, o in g:
         if (
@@ -695,10 +675,13 @@ def _build_alias_maps(
         if len(parts) != 2 or not parts[1]:
             continue
         old_local = parts[1]
+        # Alias names are post-relabeling (human-readable); resolve back to coded name
+        # via the inverse relabeling map so that onto1/onto2 membership is detectable.
+        resolved = inv_relabeling.get(old_local, old_local)
         new_local = _local(s)
-        old_to_new[old_local] = new_local
-        in1 = old_local in onto1_locals
-        in2 = old_local in onto2_locals
+        old_to_new[resolved] = new_local
+        in1 = resolved in onto1_locals
+        in2 = resolved in onto2_locals
         src = "both" if in1 and in2 else ("onto1" if in1 else ("onto2" if in2 else ""))
         if src:
             existing = new_to_source.get(new_local)
@@ -728,14 +711,17 @@ def _build_alias_maps(
                 for source_local in by_onto.values():
                     old_to_new[source_local] = new_local
 
-    # Format 3: CoMerger merged# entities
+    # Format 3: create_ontology relabeling map (old_local → new_local for rdfs:label renames)
+    if relabeling_map:
+        for old_local, new_local in relabeling_map.items():
+            if old_local not in old_to_new:
+                old_to_new[old_local] = new_local
+
+    # Format 4: CoMerger merged# entities
     # URI format: http://merged#{id1_stripped}_{id2_stripped} where the source IDs
     # had their underscores removed before joining (NCI_C12472 → NCIC12472,
     # MA_0000009 → MA0000009).  Build a normalized (no-underscore) lookup to
     # reverse-match the split parts against known source entity local names.
-    # Skipped for our own output, where "Molar_Tooth" is a label, not Molar + Tooth.
-    if (None, URIRef(_ALIAS_PRED), None) in g:
-        return old_to_new, new_to_source, uri_to_new_local
     onto1_norm = {loc.replace("_", "").lower(): loc for loc in onto1_locals}
     onto2_norm = {loc.replace("_", "").lower(): loc for loc in onto2_locals}
     _COMERGER_NS = "http://merged#"
@@ -763,47 +749,15 @@ def _build_alias_maps(
     return old_to_new, new_to_source, uri_to_new_local
 
 
-def _split_names(g: Graph) -> dict[str, str]:
-    """Local names in *g* that claim the same source entity → one shared name.
-
-    Environments are merged separately, so two of them may name one source entity
-    differently (Part_of, part_of) and both record it as an alias. Comparing with
-    the sources needs one name for both; otherwise the result depends on set order.
-    """
-    shared: dict[str, str] = {}
-
-    def find(name: str) -> str:
-        while name in shared:
-            name = shared[name]
-        return name
-
-    first_claim: dict[str, str] = {}
-    claims = {
-        (str(o).partition(";;")[2], _local(s))
-        for s, o in g.subject_objects(URIRef(_ALIAS_PRED))
-        if isinstance(s, URIRef) and isinstance(o, Literal)
-    }
-    for old, new in sorted(claims):
-        a, b = sorted((find(first_claim.setdefault(old, new)), find(new)))
-        if old and a != b:
-            shared[b] = a
-    return {name: find(name) for name in shared}
-
-
 def _compute_self_metrics(
     g: Graph,
     onto1_entities: set[URIRef],
     onto2_entities: set[URIRef],
     union: Graph | None = None,
     arom_provenance: dict[str, dict[str, str]] | None = None,
+    relabeling_map: dict[str, str] | None = None,
     applied_alignments_count: int | None = None,
 ) -> dict[str, float]:
-    """Metrics of *g*, compared with *union* where a metric needs the sources.
-
-    For a graph built from create_ontology output, *union* and the entity sets must
-    carry the same label-based names (see _renamed), or unchanged triples count as
-    lost and as new.
-    """
     cls = _classes(g)
     prop = _properties(g)
     n_c = len(cls)
@@ -825,6 +779,7 @@ def _compute_self_metrics(
     #
     _, new_to_source, _ = _build_alias_maps(
         g, onto1_locals, onto2_locals, arom_provenance=arom_provenance,
+        relabeling_map=relabeling_map,
     )
     onto1_ns = _primary_ns(onto1_entities)
     onto2_ns = _primary_ns(onto2_entities)
@@ -925,20 +880,16 @@ def _compute_self_metrics(
     connectivity = _connectivity_ratio(g)
 
     # Triple preservation ratio vs union
-    # An anonymous object (restriction, union, ...) is compared by its content:
-    # blank-node ids differ across parse sessions.
+    # BNode objects are excluded: their internal IDs differ across parse sessions,
+    # so str(bnode) comparisons produce false negatives for restrictions/unions.
     if union is not None:
         old_to_new, _, uri_to_new_local = _build_alias_maps(
             g, onto1_locals, onto2_locals, arom_provenance=arom_provenance,
+            relabeling_map=relabeling_map,
         )
 
-        split_names = _split_names(g)
-
-        def _one_name(local: str) -> str:
-            return split_names.get(local, local)
-
         def _norm(local: str) -> str:
-            return _one_name(old_to_new.get(local, local))
+            return old_to_new.get(local, local)
 
         def _norm_uri(u) -> str:
             """Prefer URI-based aliasing if available — avoids over-mapping
@@ -950,23 +901,28 @@ def _compute_self_metrics(
                 return uri_to_new_local.get(str(u), _norm(_local(u)))
             return str(u)
 
-        def _raw_name(u) -> str:
-            return _one_name(_local(u)) if isinstance(u, URIRef) else str(u)
+        def _key(s, p, o) -> tuple[str, str, str]:
+            return (
+                _local(s),
+                _local(p),
+                _local(o) if isinstance(o, URIRef) else str(o),
+            )
 
-        def _triple_keys(graph: Graph, name) -> set[tuple[str, str, str]]:
-            return {
-                (
-                    name(s),
-                    name(p),
-                    _expression_key(graph, o, name) if isinstance(o, BNode) else name(o),
-                )
-                for s, p, o in graph
-                # rdfs:label is encoded in the URI by create_ontology — not truly lost
-                if isinstance(s, URIRef) and p != _LABEL
-            }
+        def _key_norm(s, p, o) -> tuple[str, str, str]:
+            return (_norm_uri(s), _norm_uri(p), _norm_uri(o))
 
-        union_triples = _triple_keys(union, _norm_uri)
-        g_triples = _triple_keys(g, _raw_name)
+        union_triples = {
+            _key_norm(s, p, o)
+            for s, p, o in union
+            if isinstance(s, URIRef) and not isinstance(o, BNode)
+            and p != _LABEL  # rdfs:label is encoded in the URI by create_ontology — not truly lost
+        }
+        g_triples = {
+            _key(s, p, o)
+            for s, p, o in g
+            if isinstance(s, URIRef) and not isinstance(o, BNode)
+            and p != _LABEL
+        }
         tpr = (
             len(g_triples & union_triples) / len(union_triples)
             if union_triples
@@ -982,11 +938,14 @@ def _compute_self_metrics(
         # we resolve to that primary source so intra-onto triples via merged entities
         # are counted correctly.
         # Alias/relabel-normalised union keys, shared by NIRC and NCRC so both
-        # measure novelty against the SAME baseline.  _norm_uri folds entity-merge
-        # aliases back onto the merged names (Y aligned to X → Y's local name maps
-        # to X's), so naive collapse of `Y subClassOf Z` into `merged#X subClassOf Z`
-        # matches the original union triple and is NOT counted as new.  Only
-        # genuinely new edges introduced by the merge logic remain.
+        # measure novelty against the SAME baseline.  _norm_uri folds two kinds
+        # of identity change back onto the merged names: (a) entity-merge aliases
+        # (Y aligned to X → Y's local name maps to X's), so naive collapse of
+        # `Y subClassOf Z` into `merged#X subClassOf Z` matches the original union
+        # triple and is NOT counted as new; (b) OBO relabeling (NCI_C12345 →
+        # Hippocampus), so a relation that merely survived relabeling is not
+        # mistaken for newly introduced knowledge.  Only genuinely new edges
+        # introduced by the merge logic remain.
         union_keys_norm = {
             _canon_key(p, _norm_uri(s), _norm_uri(p), _norm_uri(o))
             for s, p, o in union
@@ -1053,7 +1012,7 @@ def _compute_self_metrics(
                 and not (_is_both(s) and _is_both(o))  # both↔both excluded (same as CORC rule)
                 and _intra_source(s) is not None
                 and _intra_source(s) == _intra_source(o)
-                and _canon_key(p, _raw_name(s), _raw_name(p), _raw_name(o)) not in union_keys_norm
+                and _canon_key(p, _local(s), _local(p), _local(o)) not in union_keys_norm
                 and _raw_key(s, p, o) not in union_raw
             )
         )
@@ -1068,7 +1027,7 @@ def _compute_self_metrics(
             for s, p, o in g
             if isinstance(s, URIRef) and isinstance(o, URIRef)
             and _is_cross(s, o)
-            and _canon_key(p, _raw_name(s), _raw_name(p), _raw_name(o)) not in union_keys_norm
+            and _canon_key(p, _local(s), _local(p), _local(o)) not in union_keys_norm
             and _raw_key(s, p, o) not in union_raw
         ))
 

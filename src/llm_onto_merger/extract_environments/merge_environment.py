@@ -2,10 +2,10 @@ import itertools
 import string
 from collections import deque
 
-from rdflib import OWL, RDF, RDFS, XSD, BNode, Graph, URIRef
+from rdflib import OWL, RDF, RDFS, XSD, Graph, Literal, URIRef
 
 from ..alignment.alignment import Alignment
-from ..ontology import entity_to_string, graph_to_string, namespace_of, render_kg2code_preamble
+from ..ontology import graph_to_string, namespace_of, render_kg2code_preamble
 
 _CODEC_CHARS = string.ascii_lowercase
 
@@ -23,6 +23,15 @@ _WELL_KNOWN_NS: tuple[str, ...] = (
 # Reserved code for entities introduced by the LLM (not from either source ontology).
 MERGED_NS = "http://merged#"
 MERGED_CODE = "zz"
+
+
+def _encode_border(uri: URIRef, ns_to_code: dict[str, str]) -> str:
+    """Encode a border URIRef as 'code::LocalName' for the prompt."""
+    s = str(uri)
+    ns = namespace_of(s)
+    code = ns_to_code.get(ns)
+    local = s[len(ns):]
+    return f"{code}::{local}" if code and local else s
 
 
 def build_namespace_codec(
@@ -113,7 +122,6 @@ class MergeEnvironment:
         self._ns_to_code: dict[str, str] = ns_to_code or {}
         self._code_to_ns: dict[str, str] = code_to_ns or {}
         self._max_chars = max_chars
-        self._labels: dict[BNode, str] = {}
         # Track which nodes have been queued into border1/border2 to prevent duplicate
         # deque entries when new neighbours are discovered during expand_extracted.
         self._border1_queued: set[URIRef] = set(self.border1)
@@ -132,19 +140,9 @@ class MergeEnvironment:
     def interior_char_estimate(self) -> int:
         """Estimate serialized size of the two interior graphs combined."""
         return (
-            len(graph_to_string(self.onto_1, self._ns_to_code, self._labels))
-            + len(graph_to_string(self.onto_2, self._ns_to_code, self._labels))
+            len(graph_to_string(self.onto_1, self._ns_to_code))
+            + len(graph_to_string(self.onto_2, self._ns_to_code))
         )
-
-    def expressions(self) -> dict[str, tuple[BNode, Graph]]:
-        """Label → (node, body) of every anonymous expression rendered so far."""
-        result = {}
-        for node, label in self._labels.items():
-            body = Graph()
-            for graph in (self.onto_1, self.onto_2, self.border1_graph, self.border2_graph):
-                graph.cbd(node, target_graph=body)
-            result[label] = (node, body)
-        return result
 
     def _render_border(
         self, border_graph: Graph, expanded_nodes: set[URIRef], used_chars: int
@@ -161,8 +159,14 @@ class MergeEnvironment:
         lines = []
         remaining = self._max_chars - used_chars
         for subj in subjects:
-            full_line = entity_to_string(subj, border_graph, self._ns_to_code, self._labels)
-            bare_line = entity_to_string(subj, Graph(), self._ns_to_code, self._labels)
+            enc = _encode_border(subj, self._ns_to_code)
+            tuple_strs = []
+            for _, p, o in border_graph.triples((subj, None, None)):
+                p_enc = _encode_border(URIRef(str(p)), self._ns_to_code)
+                o_enc = str(o) if isinstance(o, Literal) else _encode_border(URIRef(str(o)), self._ns_to_code)
+                tuple_strs.append(f"('{enc}', '{p_enc}', '{o_enc}')")
+            full_line = f"Entity('{enc}', tuples=[{', '.join(tuple_strs)}])"
+            bare_line = f"Entity('{enc}', tuples=[])"
             chosen = full_line if len(full_line) <= remaining else bare_line
             lines.append(chosen)
             remaining -= len(chosen) + 1  # +1 for the joining newline
@@ -174,8 +178,8 @@ class MergeEnvironment:
         Every URI is encoded as 'code::LocalName' so the LLM can reconstruct
         full URIs from the response.  Returns (prompt_string, code_to_ns).
         """
-        onto1_str = graph_to_string(self.onto_1, self._ns_to_code, self._labels)
-        onto2_str = graph_to_string(self.onto_2, self._ns_to_code, self._labels)
+        onto1_str = graph_to_string(self.onto_1, self._ns_to_code)
+        onto2_str = graph_to_string(self.onto_2, self._ns_to_code)
         alignments_str = "\n".join(al.to_string() for al in self.alignments)
         base_chars = len(onto1_str) + len(onto2_str) + len(alignments_str)
         border1_str = self._render_border(self.border1_graph, self.expanded_nodes_1, base_chars)

@@ -1,26 +1,11 @@
 import re
 from pathlib import Path
 
-from rdflib import RDFS, BNode, Graph, Literal, URIRef
-from rdflib.namespace import split_uri
+from rdflib import RDFS, Graph, Literal, URIRef
 
 from ..logger import get_logger
 
 log = get_logger(__name__)
-
-
-def predicate_serializable(p: URIRef) -> bool:
-    """True iff *p* can be written as an RDF/XML predicate (a splittable QName).
-
-    RDF/XML emits every predicate as an element QName, so its local part must be
-    a valid XML NCName.  Otherwise graph.serialize(format="xml") raises ValueError
-    or, for '%', '(' and ')', writes a file that no XML parser accepts.
-    """
-    try:
-        _, local = split_uri(str(p))
-    except ValueError:
-        return False
-    return not any(c in local for c in "%()")
 
 # Control characters that are illegal in XML 1.0 (everything in C0 except
 # tab / LF / CR).  LLM-generated comments/labels occasionally contain one — e.g.
@@ -56,10 +41,8 @@ def _relabel_entities(g: Graph) -> dict[str, str]:
     """For every URI that carries an rdfs:label, replace its local name (the
     fragment after '#', or the last path segment after '/') with the label
     value — whitespace is replaced by '_'.  The label triple is removed after
-    the rename.  Properties are renamed where they are used as predicates too.
-    Entities whose computed target URI is already occupied are skipped to avoid
-    silent merges, as are used properties whose new URI RDF/XML could not write
-    as a predicate.  Returns a mapping of old URI → new URI."""
+    the rename.  Entities whose computed target URI is already occupied are
+    skipped to avoid silent merges.  Returns a mapping of old URI → new URI."""
     renames: dict[URIRef, tuple[URIRef, object]] = {}
     seen_new: set[URIRef] = set()
     existing: frozenset[URIRef] = frozenset(
@@ -85,8 +68,6 @@ def _relabel_entities(g: Graph) -> dict[str, str]:
 
         if new_uri == s or new_uri in seen_new or new_uri in existing:
             continue
-        if (None, s, None) in g and not predicate_serializable(new_uri):
-            continue
 
         renames[s] = (new_uri, label_o)
         seen_new.add(new_uri)
@@ -98,9 +79,6 @@ def _relabel_entities(g: Graph) -> dict[str, str]:
         for s, p, o in list(g.triples((None, None, old))):
             g.remove((s, p, o))
             g.add((s, p, new))
-        for s, p, o in list(g.triples((None, old, None))):
-            g.remove((s, p, o))
-            g.add((s, new, o))
         g.remove((new, RDFS.label, label_o))
 
     return {str(old): str(new) for old, (new, _) in renames.items()}
@@ -166,17 +144,11 @@ def get_neighbors(graph: Graph, entity_id: URIRef) -> list[URIRef]:
 
 
 def move_entity_triples(entity: URIRef, source: Graph, target: Graph) -> list[tuple]:
-    """Move all triples where entity is subject or object from source to target.
-
-    Anonymous expressions (owl:Restriction, owl:unionOf, ...) stay whole: the ones
-    the entity points to move with it, and a triple inside somebody else's
-    expression stays with that expression.  Returns the entity's own triples,
-    without the bodies of its expressions.
-    """
-    triples = list(source.triples((entity, None, None))) + [
-        t for t in source.triples((None, None, entity)) if not isinstance(t[0], BNode)
-    ]
-    for triple in [*triples, *source.cbd(entity)]:
+    """Move all triples where entity is subject or object from source to target."""
+    triples = list(source.triples((entity, None, None))) + list(
+        source.triples((None, None, entity))
+    )
+    for triple in triples:
         target.add(triple)
         source.remove(triple)
     return triples

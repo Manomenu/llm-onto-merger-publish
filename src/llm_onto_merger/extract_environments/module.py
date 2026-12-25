@@ -76,9 +76,11 @@ def _build_merge_environment(
     # moved by move_entity_triples above, so they will NOT appear here.
     border1_graph, border2_graph = Graph(), Graph()
     for node in border_set1:
-        source_1.cbd(node, target_graph=border1_graph)
+        for triple in source_1.triples((node, None, None)):
+            border1_graph.add(triple)
     for node in border_set2:
-        source_2.cbd(node, target_graph=border2_graph)
+        for triple in source_2.triples((node, None, None)):
+            border2_graph.add(triple)
 
     log.info(
         "env #%d  done  |  onto1: %d triples  onto2: %d triples"
@@ -158,7 +160,8 @@ def _expand_one(
                         border_graph.add((s, p, o))
                 else:
                     border.append(neighbour)
-                    source.cbd(neighbour, target_graph=border_graph)
+                    for triple in source.triples((neighbour, None, None)):
+                        border_graph.add(triple)
 
         return node
     return None

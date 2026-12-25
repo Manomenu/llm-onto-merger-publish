@@ -11,7 +11,7 @@ go through the `.env` file (copy it from `.env.example`).
 |---------|------|----------------|
 | **Ollama** (default) | local model on `localhost:11434` | `OLLAMA_MODEL`, `OLLAMA_HOST` |
 | **vLLM** (OpenAI-compatible) | self-hosted server (e.g. gpt-oss-20b on a GPU) | `USE_VLLM=true`, `VLLM_MODEL`, `VLLM_HOST` |
-| **OpenRouter** | selected via the `--model` CLI flag | `OPENROUTER_API_KEY` (+ optional `OPENROUTER_HOST`, `OPENROUTER_PROVIDER`) |
+| **OpenRouter** | selected via the `--model` CLI flag | `OPENROUTER_API_KEY` (+ optional `OPENROUTER_HOST`) |
 
 Selection:
 - no `--model` + `USE_VLLM=false` → **Ollama**;
@@ -31,18 +31,6 @@ DEBUG=1
 Run (no `--model` → uses the backend from `.env`):
 ```bash
 uv run llm-onto-merger --base A.owl --candidate B.owl --output out/
-```
-
-## OpenRouter provider — important for gpt-oss-20b
-
-OpenRouter picks a provider per call, and not every provider enforces the JSON
-schema of the answer. An answer that breaks the schema falls back to the
-deterministic merge. With `openai/gpt-oss-20b` on `confOf-ekaw` (2026-12-25) that
-happened in 4 of 16 environments; the paper's vLLM runs had 0. Pin a provider that
-enforces the schema, which also keeps repeated runs comparable:
-
-```dotenv
-OPENROUTER_PROVIDER=CoreWeave   # 8 of 8 test calls valid on 2026-12-25
 ```
 
 ## Timeout — important for reasoning models

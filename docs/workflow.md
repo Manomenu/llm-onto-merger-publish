@@ -327,11 +327,7 @@ Entity('aa:Person', tuples=[
 
 This makes every triple element fully decodable: `code_to_ns["ah"] + "subClassOf"`
 → `http://www.w3.org/2002/07/owl#subClassOf`. Literals (strings, numbers) are
-written without encoding. An anonymous OWL expression (`owl:Restriction`,
-`owl:unionOf`, ...) is written as a label with its full content,
-`_:e1 [ah:onProperty aa:writtenBy; ah:someValuesFrom aa:Person; ...]`; the LLM keeps
-it by returning the label, and the code restores the original expression. Border
-nodes are encoded too. Alignments are appended as
+written without encoding. Border nodes are encoded too. Alignments are appended as
 a separate section:
 
 ```
@@ -382,12 +378,11 @@ An entity has only `uri` (in `code:LocalName` form) and `tuples` — there is no
 separate `name` field, because the name is embedded in the `uri`. The LLM may use
 `zz:NewName` for entirely new concepts.
 
-`entities_to_graph(entities, code_to_ns, expressions)` decodes each element via `_decode(coded, code_to_ns)`:
+`entities_to_graph(entities, code_to_ns)` decodes each element via `_decode(coded, code_to_ns)`:
 - `"aa:Researcher"` → `URIRef("http://cmt#Researcher")`
 - `"ah:subClassOf"` → `URIRef("http://www.w3.org/2002/07/owl#subClassOf")`
 - `"zz:NewConcept"` → `URIRef("http://merged#NewConcept")`
 - `"some string"` (no code) → `Literal("some string")`
-- `"_:e1"` → the original anonymous expression with that label, with its whole body
 
 Triples whose predicate is not a URIRef are skipped.
 

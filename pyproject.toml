@@ -36,10 +36,3 @@ dependencies = [
 
 [project.scripts]
 llm-onto-merger = "llm_onto_merger.main:main"
-
-[dependency-groups]
-dev = ["pytest"]
-
-[tool.pytest.ini_options]
-pythonpath = ["tests"]
-testpaths = ["tests"]

@@ -1,19 +1,14 @@
-import re
-
 from pydantic import BaseModel
-from rdflib import OWL, RDF, RDFS, BNode, Graph, Literal, URIRef
+from rdflib import OWL, RDF, RDFS, Graph, Literal, URIRef
+from rdflib.namespace import split_uri
 
 from ..logger import get_logger
-from .graph import predicate_serializable
 from .uri import namespace_of
 
 log = get_logger(__name__)
 
 ALIAS_PREDICATE_CODED = "zz::alias"
 ALIAS_PREDICATE = "http://merged#alias"
-
-# Label of an anonymous OWL expression in the prompt, e.g. '_:e12'.
-_LABEL_RE = re.compile(r"_:e\d+")
 
 # Well-known local names → canonical predicate URIRef. Used as a fallback when
 # the LLM emits a hallucinated code prefix (e.g. 'ha::alias' instead of
@@ -64,21 +59,15 @@ where:
   tuples — outgoing triples: list of (subject_uri, predicate_uri, object_uri_or_literal)
            every URI element uses the same 'code::LocalName' encoding
            literal values (strings, numbers) are written as-is without a code prefix
-           an anonymous OWL expression (restriction, union, ...) is written as
-           '_:eN [its content]', where _:eN is its label
 
 Example:
   Entity('aa::Person', tuples=[
       ('aa::Person', '{rdfs}::subClassOf', 'ab::Animal'),
       ('aa::Person', '{rdf}::type', '{owl}::Class'),
-      ('aa::Person', '{rdfs}::subClassOf', '_:e1 [{owl}::onProperty aa::hasParent; {owl}::someValuesFrom aa::Person; {rdf}::type {owl}::Restriction]'),
   ])
 
 When generating a Merged_Ontology you MUST use the same code prefixes for existing entities.
 For entirely new concepts you may use 'zz::NewName'.
-To keep an anonymous expression, give its label alone as the object, e.g.
-('aa::Person', '{rdfs}::subClassOf', '_:e1'). Its content is restored from the input
-and follows merged entities, so do not repeat or edit it, and do not invent new labels.
 """
 
 
@@ -155,63 +144,42 @@ def _decode(coded: str, code_to_ns: dict[str, str]) -> URIRef | Literal:
     return Literal(coded)
 
 
-def _expression_to_string(node: BNode, graph: Graph, ns_to_code: dict[str, str]) -> str:
-    """Render an anonymous OWL expression with all its content, Turtle-style:
-    '[p o; p o]' for a node, '(a b)' for an RDF list."""
-
-    def render(o) -> str:
-        if isinstance(o, BNode):
-            return _expression_to_string(o, graph, ns_to_code)
-        return str(o) if isinstance(o, Literal) else _encode(str(o), ns_to_code)
-
-    if (node, RDF.first, None) in graph:
-        return f"({' '.join(render(item) for item in graph.items(node))})"
-    parts = (f"{render(p)} {render(o)}" for p, o in graph.predicate_objects(node))
-    return f"[{'; '.join(sorted(parts))}]"
-
-
-def entity_tuples(
-    subj: URIRef, graph: Graph, ns_to_code: dict[str, str], labels: dict[BNode, str]
-) -> list[tuple[str, str, str]]:
-    """Encode the outgoing triples of *subj* as KG2Code (s, p, o) tuples.
-
-    An anonymous object is written as '_:eN [content]'.  The label is what
-    entities_to_graph uses to put the original expression back; *labels* collects
-    the ones handed out, so a node keeps one label within an environment.
-    """
-    subj_enc = _encode(str(subj), ns_to_code)
-    tuples = []
-    for p, o in graph.predicate_objects(subj):
-        if isinstance(o, BNode):
-            label = labels.setdefault(o, f"_:e{len(labels) + 1}")
-            o_enc = f"{label} {_expression_to_string(o, graph, ns_to_code)}"
-        else:
-            o_enc = str(o) if isinstance(o, Literal) else _encode(str(o), ns_to_code)
-        tuples.append((subj_enc, _encode(str(p), ns_to_code), o_enc))
-    return tuples
-
-
-def entity_to_string(
-    subj: URIRef, graph: Graph, ns_to_code: dict[str, str], labels: dict[BNode, str]
-) -> str:
-    """Render one entity as a KG2Code Entity(...) declaration."""
-    tuples = ", ".join(
-        f"('{s}', '{p}', '{o}')" for s, p, o in entity_tuples(subj, graph, ns_to_code, labels)
-    )
-    return f"Entity('{_encode(str(subj), ns_to_code)}', tuples=[{tuples}])"
-
-
-def graph_to_string(
-    graph: Graph, ns_to_code: dict[str, str], labels: dict[BNode, str]
-) -> str:
+def graph_to_string(graph: Graph, ns_to_code: dict[str, str]) -> str:
     """Render all entities in *graph* as KG2Code Entity(...) declarations.
 
     Every URI — subject, predicate, object — is encoded as 'code:LocalName'
     using ns_to_code so the full URI can be reconstructed from the response.
     Does NOT include KG2CODE_PREAMBLE.
     """
-    subjects = sorted({s for s in graph.subjects() if isinstance(s, URIRef)}, key=str)
-    return "\n".join(entity_to_string(s, graph, ns_to_code, labels) for s in subjects)
+    subjects = sorted({s for s, _, _ in graph if isinstance(s, URIRef)}, key=str)
+    lines = []
+    for subj in subjects:
+        subj_enc = _encode(str(subj), ns_to_code)
+        tuple_strs = [
+            f"('{subj_enc}', '{_encode(str(p), ns_to_code)}', "
+            f"'{str(o) if isinstance(o, Literal) else _encode(str(o), ns_to_code)}')"
+            for _, p, o in graph.triples((subj, None, None))
+        ]
+        lines.append(f"Entity('{subj_enc}', tuples=[{', '.join(tuple_strs)}])")
+    return "\n".join(lines)
+
+
+def _predicate_serializable(p: URIRef) -> bool:
+    """True iff *p* can be written as an RDF/XML predicate (a splittable QName).
+
+    RDF/XML emits every predicate as an element QName, so its local part must be
+    a valid XML NCName.  LLM hallucinations occasionally yield a decodable but
+    non-NCName local name (e.g. 'http://merged#alias?' from a stray 'zz::alias?')
+    which decodes fine yet makes graph.serialize(format="xml") raise
+    ValueError("Can't split ...").  We mirror the serializer's own check
+    (rdflib.namespace.split_uri) so such triples are dropped up front instead of
+    crashing the whole merge at save time.
+    """
+    try:
+        split_uri(str(p))
+        return True
+    except ValueError:
+        return False
 
 
 def _is_valid_entity(e: Entity, code_to_ns: dict[str, str]) -> bool:
@@ -233,6 +201,8 @@ def _decode_alias_literal(s: str, code_to_ns: dict[str, str]) -> URIRef | None:
       3. Regex scan:      find first 'code::LocalName' pattern in prose
     Logs a warning for every fallback used; returns None only if all fail.
     """
+    import re
+
     def _try(code: str, local: str, source: str) -> URIRef | None:
         ns = code_to_ns.get(code)
         if ns and local:
@@ -294,15 +264,9 @@ def build_alias_map(graphs: list[Graph], code_to_ns: dict[str, str]) -> dict[str
     return result
 
 
-def entities_to_graph(
-    entities: list[Entity],
-    code_to_ns: dict[str, str],
-    expressions: dict[str, tuple[BNode, Graph]],
-) -> tuple[Graph, DropReport]:
+def entities_to_graph(entities: list[Entity], code_to_ns: dict[str, str]) -> tuple[Graph, DropReport]:
     """Reconstruct an rdflib Graph from LLM-returned Entity list.
 
-    An object starting with a label from *expressions* ('_:eN' → node and body, see
-    MergeEnvironment.expressions) becomes that original anonymous expression.
     Every URI element is decoded via code_to_ns.  Unknown codes fall back to
     Literal; triples whose subject or predicate does not decode as URIRef are
     dropped with a warning.  Returns (graph, drop_report).
@@ -336,21 +300,9 @@ def entities_to_graph(
                         p_coded, str(fallback),
                     )
                     p = fallback
-            label = _LABEL_RE.match(o_coded)
-            if label:
-                if label[0] not in expressions:
-                    log.warning(
-                        "Triple dropped: unknown expression label in '%s' (subject was '%s')",
-                        o_coded, entity.uri,
-                    )
-                    continue
-                o, body = expressions[label[0]]
-            else:
-                body = Graph()
-                o = _decode(o_coded, code_to_ns)
-            if isinstance(p, URIRef) and predicate_serializable(p):
+            o = _decode(o_coded, code_to_ns)
+            if isinstance(p, URIRef) and _predicate_serializable(p):
                 graph.add((subj, p, o))
-                graph += body
             elif isinstance(p, URIRef):
                 # Decoded to a URI but its local name is not a valid XML NCName
                 # (e.g. 'http://merged#alias?') — unusable as an RDF/XML

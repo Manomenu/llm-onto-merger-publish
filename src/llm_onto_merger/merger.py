@@ -22,12 +22,7 @@ from llm_onto_merger.logger import get_logger
 from llm_onto_merger.merge_environments.agent import build_merge_agent
 from llm_onto_merger.merge_environments.module import MergeEnvironmentsModule
 from llm_onto_merger.alignment.alignment import Alignment
-from llm_onto_merger.ontology import (
-    apply_alignments,
-    create_ontology,
-    local_name,
-    save_ontology,
-)
+from llm_onto_merger.ontology import apply_alignments, create_ontology, save_ontology
 from llm_onto_merger.settings import settings
 
 log = get_logger(__name__)
@@ -77,8 +72,12 @@ class LLMOntologyMerger:
         # Save relabeling map so metrics can normalise TPR against raw union triples.
         # Format: {old_local_name: new_local_name} for every entity relabelled by create_ontology.
         if all_renames:
+            def _local_name(uri: str) -> str:
+                idx = max(uri.rfind("#"), uri.rfind("/"))
+                return uri[idx + 1:] if idx >= 0 else uri
+
             relabeling_local = {
-                local_name(old): local_name(new)
+                _local_name(old): _local_name(new)
                 for old, new in all_renames.items()
             }
             relabeling_path = out_dir / "relabeling_map.json"
