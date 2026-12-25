@@ -23,10 +23,10 @@ _TAUTOLOGIES_ON_SELF = _AXIOMS - {RDF.type, OWL.inverseOf}
 # One LLM-written text of these per entity is enough.
 _ONE_TEXT = (RDFS.comment, RDFS.label)
 # Section headers of our own prompt that a model may take for entities.
-_PROMPT_SECTIONS = frozenset({
-    "Border", "Border_1", "Border_2", "BorderEntity", "Border_Entity", "Ontology_1", "Ontology_2",
-    "Merged_Ontology", "Alignment", "Alignments",
-})
+_PROMPT_SECTION = re.compile(
+    r"(.*_)?border(_?[12]|_?(entity|entities|node|triple|triples))?|ontology_[12]"
+    r"|merged_ontology|alignments?", re.I,
+)
 Triple = tuple
 
 
@@ -45,6 +45,11 @@ class CleaningReport(BaseModel):
 
     def counts(self) -> dict[str, int]:
         return dict(sorted(Counter(d.reason for d in self.dropped).items()))
+
+
+def squash(name: str) -> str:
+    """Local name of a URI without case, spaces, "_" and "-" (C, C++ and .c stay apart)."""
+    return re.sub(r"[\s_-]+", "", local_name(str(name)).lower())
 
 
 def is_vocabulary(uri: URIRef) -> bool:
@@ -118,9 +123,11 @@ def _meaningless(triple: Triple, source: Graph, known: set, declared: set, class
         return "says a thing about itself"
     if p in _AXIOMS and isinstance(o, Literal):
         return "text in place of an entity"
-    if any(isinstance(x, URIRef) and local_name(str(x)) in _PROMPT_SECTIONS and x not in known
+    if any(isinstance(x, URIRef) and _PROMPT_SECTION.fullmatch(local_name(str(x))) and x not in known
            for x in triple):
         return "prompt section taken for an entity"
+    if p == RDFS.subClassOf and squash(s) == squash(o):
+        return "kind of a thing with the same name"
     # rdf:type owl:Class and the like: the object is vocabulary, the statement a declaration.
     if any(x == OWL.Thing or (isinstance(x, URIRef) and _is_fake_thing(x) and x not in known)
            for x in (s, o)):

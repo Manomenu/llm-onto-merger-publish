@@ -306,3 +306,37 @@ def test_entity_written_with_the_code_of_new_ones_is_the_existing_entity(tmp_pat
 
     assert not result.restored
     assert _named(raw) == _named(result.ontology)
+
+
+def test_published_synonyms_stay_when_the_answer_leaves_them_out(tmp_path):
+    first = FIRST + """
+        a:synonym a owl:AnnotationProperty . a:Organ a:synonym a:g1 . a:g1 rdfs:label "organum" ."""
+    raw, result = _integrate(
+        tmp_path, accepted=False, first=first, remove=[A + "Organ"], change="a:Organ a owl:Class .",
+    )
+
+    assert (URIRef(A + "Organ"), URIRef(A + "synonym"), URIRef(A + "g1")) in result.ontology
+
+
+def test_no_entity_is_a_kind_of_one_with_the_same_name(tmp_path):
+    raw, result = _integrate(
+        tmp_path, accepted=False, change="b:Lung rdfs:subClassOf a:Lung, m:LUNG . m:LUNG a owl:Class .",
+    )
+
+    assert _named(raw) == _named(result.ontology)
+    assert set(result.cleaning.counts()) <= {
+        "kind of a thing with the same name", "says a thing about itself"
+    }
+
+
+def test_new_name_for_context_entities_does_not_become_a_third_entity(tmp_path):
+    envs, *_ = _extract(tmp_path, pairs=[("Lung", "Lung"), ("Organ", "Body_Part")], max_chars=300)
+    assert any(URIRef(A + "Organ") not in env.described for env in envs)
+
+    raw, result = _integrate(
+        tmp_path, accepted=False, pairs=[("Lung", "Lung"), ("Organ", "Body_Part")], max_chars=300,
+        change="""m:Organ a owl:Class ; m:alias "aa;;Organ", "ac;;Body_Part" .
+                  b:Left_Lung rdfs:subClassOf m:Organ .""",
+    )
+
+    assert URIRef(M + "Organ") not in result.ontology.all_nodes()
