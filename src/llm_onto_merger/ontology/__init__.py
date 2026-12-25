@@ -10,6 +10,7 @@ from .kg2code import (
     DropReport,
     Entity,
     entities_to_graph,
+    entity_to_string,
     graph_to_string,
     render_kg2code_preamble,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "render_kg2code_preamble",
     "DropReport",
     "Entity",
+    "entity_to_string",
     "graph_to_string",
     "entities_to_graph",
     # graph

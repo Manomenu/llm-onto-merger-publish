@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     # OpenRouter backend (OpenAI-compatible), selected via --model on the CLI
     openrouter_api_key: str = ""
     openrouter_host: str = "https://openrouter.ai/api/v1"
+    # Only this OpenRouter provider serves the calls; empty = OpenRouter chooses per call.
+    openrouter_provider: str = ""
 
     parallel_llm_request_count: int = 4
     debug: bool = False

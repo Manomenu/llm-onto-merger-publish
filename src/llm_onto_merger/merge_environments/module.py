@@ -173,7 +173,7 @@ class MergeEnvironmentsModule:
                 seed_label,
             )
         merged_graph, drop_report = entities_to_graph(
-            merged.Merged_Ontology, code_to_uri
+            merged.Merged_Ontology, code_to_uri, merge_environment.expressions()
         )
         _audit_merge(
             idx, merge_environment, merged_graph,

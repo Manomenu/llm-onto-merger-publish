@@ -42,19 +42,34 @@ from metrics_def import (  # noqa: E402
     _fmt,
     _fmt_applied,
     _load_graph,
+    _renamed,
 )
 
+from llm_onto_merger.ontology import create_ontology  # noqa: E402
+
 # ── Per-scenario computation ───────────────────────────────────────────────────
+
+
+def _sources(onto1: Graph, onto2: Graph) -> tuple[Graph, set[URIRef], set[URIRef]]:
+    """Union of both inputs and the named entities each of them describes."""
+    entities1, entities2 = (
+        {s for s in onto.subjects() if isinstance(s, URIRef)} for onto in (onto1, onto2)
+    )
+    return onto1 + onto2, entities1, entities2
 
 
 def _compute_scenario(
     out_dir: Path,
     onto1: Graph,
     onto2: Graph,
-    union: Graph,
-    onto1_entities: set[URIRef],
-    onto2_entities: set[URIRef],
+    onto1_named: Graph,
+    onto2_named: Graph,
 ) -> dict | None:
+    """Metrics of every tool output in *out_dir*.
+
+    onto1_named / onto2_named are the inputs under the label-based names our merger
+    gives them; its output is compared with those, the other tools' with the raw inputs.
+    """
     merged_path = out_dir / "merged_ontology.owl"
     if not merged_path.exists():
         print(
@@ -97,6 +112,9 @@ def _compute_scenario(
             boomer_stats_path.read_text(encoding="utf-8")
         ).get("code_provenance")
 
+    union, onto1_entities, onto2_entities = _sources(onto1, onto2)
+    named_sources = _sources(onto1_named, onto2_named)
+
     graphs: dict[str, Graph] = {"union_input": union, "merged_ontology": merged}
     if applied is not None:
         graphs["applied_alignments"] = applied
@@ -106,12 +124,6 @@ def _compute_scenario(
         graphs["comerger_ontology"] = comerger
     if boomer is not None:
         graphs["boomer_ontology"] = boomer
-
-    relabeling_map: dict[str, str] | None = None
-    relabeling_path = out_dir / "relabeling_map.json"
-    if relabeling_path.exists():
-        relabeling_map = json.loads(relabeling_path.read_text(encoding="utf-8"))
-        print(f"  relabeling_map: {len(relabeling_map)} entries")
 
     # Read stats sidecars before the metrics loop so we can pass authoritative
     # applied_alignments_count to _compute_self_metrics for every tool.  This
@@ -148,7 +160,11 @@ def _compute_scenario(
     metrics: dict[str, dict[str, float | None]] = {}
     for name, g in graphs.items():
         print(f"  computing metrics: {name} ({len(g)} triples) …", flush=True)
-        union_arg = None if name == "union_input" else union
+        reference, entities1, entities2 = (
+            named_sources
+            if name == "merged_ontology"
+            else (union, onto1_entities, onto2_entities)
+        )
         prov = (
             arom_provenance
             if name == "arom_ontology"
@@ -158,15 +174,13 @@ def _compute_scenario(
             if name == "boomer_ontology"
             else None
         )
-        rmap = relabeling_map if name == "merged_ontology" else None
         aac = applied_count_by_graph.get(name)
         metrics[name] = _compute_self_metrics(
             g,
-            onto1_entities,
-            onto2_entities,
-            union_arg,
+            entities1,
+            entities2,
+            None if name == "union_input" else reference,
             arom_provenance=prov,
-            relabeling_map=rmap,
             applied_alignments_count=aac,
         )
         metrics[name]["unsatisfiable_classes"] = None  # HermiT disabled
@@ -1039,21 +1053,17 @@ def main() -> None:
     print(f"Loading inputs from {inputs_dir}")
     onto1 = _load_graph(str(owl_files[0]))
     onto2 = _load_graph(str(owl_files[1]))
-    union = Graph()
-    for t in onto1:
-        union.add(t)
-    for t in onto2:
-        union.add(t)
-    onto1_entities: set[URIRef] = {s for s, _, _ in onto1 if isinstance(s, URIRef)}
-    onto2_entities: set[URIRef] = {s for s, _, _ in onto2 if isinstance(s, URIRef)}
-    print(f"  union_input: {len(union)} triples")
+    onto1_named, onto2_named = (
+        _renamed(onto, create_ontology(path)[1])
+        for onto, path in zip((onto1, onto2), owl_files)
+    )
 
     scenarios: list[dict] = []
     for path_str in args.paths:
         path = Path(path_str)
         print(f"\nProcessing scenario: {path}")
         scenario = _compute_scenario(
-            path, onto1, onto2, union, onto1_entities, onto2_entities
+            path, onto1, onto2, onto1_named, onto2_named
         )
         if scenario is not None:
             scenarios.append(scenario)
