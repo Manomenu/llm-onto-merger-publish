@@ -98,7 +98,7 @@ def _build_instructions(ns_to_code: dict[str, str], code_to_ns: dict[str, str]) 
           An unintended second domain causes unexpected inferences, and if the two domain classes are disjoint it causes unsatisfiability. The same applies to `{rdfs}::range`.
           When properties from Ontology_1 and Ontology_2 share the same name or are being merged, you MUST resolve conflicting domain/range declarations into exactly ONE before placing the property in Merged_Ontology. Resolve using this priority order:
           (1) If one domain class is a subclass (or superclass) of the other in the domain, keep the MORE GENERAL class as the single domain — it covers all valid instances without over-restricting.
-          (2) If the two classes are related but neither subsumes the other, and domain knowledge supports a natural common superclass, introduce that superclass (e.g. `MedicalRole` for `Physician` and `Nurse`) and use it as the single domain. Alternatively, if appropriate, declare `owl:unionOf` as an anonymous domain class.
+          (2) If the two classes are related but neither subsumes the other, and domain knowledge supports a natural common superclass, introduce that superclass (e.g. `MedicalRole` for `Physician` and `Nurse`) and use it as the single domain.
           (3) If the two domain classes are entirely unrelated in the domain (e.g. `Person` and `Vehicle` for the same property name), this almost certainly means the two properties have different semantics. Keep them as TWO SEPARATE PROPERTIES with distinct, disambiguating names in Merged_Ontology — forcing a merge would produce semantically incorrect inferences.
           Goal: every property in Merged_Ontology MUST have at most one `{rdfs}::domain` triple and at most one `{rdfs}::range` triple. Properties with no domain/range are acceptable.
 
@@ -135,6 +135,7 @@ def _build_instructions(ns_to_code: dict[str, str], code_to_ns: dict[str, str]) 
         It would be even better if "MedicialSurgery" class has added "alias" property to "Surgery".
         - CRITICAL: preserve complex OWL axiom structures exactly as they appear in the inputs:
           * `{rdf}::type {owl}::Class` and `{rdf}::type {owl}::ObjectProperty`/`{owl}::DatatypeProperty` declarations — do not strip type declarations when restructuring the hierarchy.
+          * anonymous expressions (`_:eN [...]`) — keep each one on its entity (or on the entity that replaces it) by repeating the triple with the label `_:eN` as the object. Drop one only if it is wrong in the domain.
 
         Hierarchy integration quality
         - Merged_Ontology is of higher quality if there is more "is-a" relations between entities from Ontology_1 and Ontology_2 in Merged_Ontology.
@@ -191,7 +192,12 @@ def build_merge_agent(
             f"Run nonce: {run_nonce} (opaque per-run identifier; carries no "
             "ontology information — ignore it when merging).\n" + instructions
         )
+    default_options = {}
     if model is not None:
+        if settings.openrouter_provider:
+            default_options["extra_body"] = {
+                "provider": {"only": [settings.openrouter_provider], "require_parameters": True}
+            }
         client = OpenAIChatClient(
             model=model,
             async_client=AsyncOpenAI(
@@ -217,4 +223,5 @@ def build_merge_agent(
     return client.as_agent(
         name="Ontology Merger Agent",
         instructions=instructions,
+        default_options=default_options,
     )
