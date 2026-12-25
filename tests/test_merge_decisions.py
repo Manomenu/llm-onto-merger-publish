@@ -285,3 +285,24 @@ def test_invented_entity_is_not_put_in_a_source_namespace(tmp_path):
     )
 
     assert (URIRef(A + "C1"), RDFS.subClassOf, URIRef(M + "Airway")) in result.ontology
+
+
+def test_published_texts_stay_when_the_answer_rewrites_them(tmp_path):
+    first = FIRST + """ a:Organ rdfs:comment "from UMLS" ."""
+    _, result = _integrate(
+        tmp_path, accepted=False, first=first, remove=[A + "Organ"],
+        change="""a:Organ a owl:Class ; rdfs:comment "A part of a body." .""",
+    )
+
+    comments = set(result.ontology.objects(URIRef(A + "Organ"), RDFS.comment))
+    assert comments == {Literal("from UMLS")}
+
+
+def test_entity_written_with_the_code_of_new_ones_is_the_existing_entity(tmp_path):
+    raw, result = _integrate(
+        tmp_path, accepted=False, remove=[B + "Left_Lung"],
+        change="m:Left_Lung a owl:Class ; rdfs:subClassOf b:Lung .",
+    )
+
+    assert not result.restored
+    assert _named(raw) == _named(result.ontology)

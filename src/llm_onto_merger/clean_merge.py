@@ -20,7 +20,8 @@ _AXIOMS = frozenset({
     OWL.equivalentClass, OWL.equivalentProperty, OWL.inverseOf, OWL.sameAs,
 })
 _TAUTOLOGIES_ON_SELF = _AXIOMS - {RDF.type, OWL.inverseOf}
-_ANNOTATIONS = (RDFS.comment, RDFS.label)
+# One LLM-written text of these per entity is enough.
+_ONE_TEXT = (RDFS.comment, RDFS.label)
 # Section headers of our own prompt that a model may take for entities.
 _PROMPT_SECTIONS = frozenset({
     "Border", "Border_1", "Border_2", "BorderEntity", "Border_Entity", "Ontology_1", "Ontology_2",
@@ -150,17 +151,16 @@ def clean_new_triples(source: Graph, new: list[Triple]) -> tuple[list[Triple], C
     kept: list[Triple] = []
     subclass: list[Triple] = []
     disjoint: list[Triple] = []
-    annotated = {(s, p) for p in _ANNOTATIONS for s in source.subjects(p)}
+    annotated = {(s, p) for s, p, o in source if isinstance(o, Literal) or p in _ONE_TEXT}
     for triple in new:
         s, p, o = triple
         if reason := _meaningless(triple, source, known, declared, classes):
             report.drop(reason, triple)
-        elif p in _ANNOTATIONS:
-            if (s, p) in annotated:
-                report.drop("entity already has this annotation", triple)
-            else:
-                annotated.add((s, p))
-                kept.append(triple)
+        elif (isinstance(o, Literal) or p in _ONE_TEXT) and (s, p) in annotated:
+            report.drop("entity already has this annotation", triple)
+        elif p in _ONE_TEXT:
+            annotated.add((s, p))
+            kept.append(triple)
         elif p == RDFS.subClassOf and isinstance(o, URIRef):
             subclass.append(triple)
         elif p == OWL.disjointWith and isinstance(o, URIRef):

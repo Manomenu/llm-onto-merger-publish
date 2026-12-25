@@ -101,6 +101,25 @@ def _joined_names(replaces: dict[URIRef, set[URIRef]], seeds: set[URIRef]) -> se
         group |= more
 
 
+def _use_existing_names(
+    env: MergeEnvironment, answer: Graph, by_name: dict[str, set[URIRef]], known: set[URIRef]
+) -> Graph:
+    """Replace an invented entity by the source entity of the same name, if there is
+    exactly one (first in this environment, then anywhere).  LLMs often write an existing
+    entity with the namespace code of new ones."""
+    named = {s for s, _, _ in answer.triples((None, _ALIAS, None))}
+    existing: dict = {}
+    for node in {x for s, _, o in answer for x in (s, o) if isinstance(x, URIRef)} - named - known:
+        same = by_name.get(_squash(node), set())
+        near = same & env.described or same
+        if len(near) == 1 and not is_vocabulary(node):
+            existing[node] = next(iter(near))
+    result = Graph()
+    for s, p, o in answer:
+        result.add((existing.get(s, s), p, existing.get(o, o)))
+    return result
+
+
 def _read_answer(
     env: MergeEnvironment, answer: Graph, accepted: bool, code_to_ns: dict[str, str]
 ) -> tuple[Graph, dict[URIRef, set[URIRef]], set[URIRef]]:
@@ -116,20 +135,18 @@ def _read_answer(
             replaces[s].add(old)
 
     seeds = {URIRef(uri) for al in env.alignments for uri in (al.entity1, al.entity2)}
-    if not accepted:
-        # The pair was rejected, so an answer that still merges it is not followed there.
-        joined = _joined_names(replaces, seeds)
-        for name in sorted(joined):
-            replaces.pop(name, None)
-            for triple in [t for t in statements if name in (t[0], t[2])]:
-                statements.remove(triple)
-        if joined:
-            for triple in (*env.onto_1, *env.onto_2):
-                if triple[2] in seeds:
-                    statements.add(triple)
-
+    # If the pair was rejected, an answer that still merges it is not followed there.
+    joined = set() if accepted else _joined_names(replaces, seeds)
+    for name in joined:
+        replaces.pop(name, None)
+    for triple in [t for t in statements if joined & {t[0], t[2]}]:
+        statements.remove(triple)
     gone = set().union(*replaces.values()) if replaces else set()
     missing = {n for n in env.described if n not in gone and (n, None, None) not in statements}
+    if joined:
+        for triple in (*env.onto_1, *env.onto_2):
+            if triple[2] in seeds:
+                statements.add(triple)
     return statements, replaces, missing
 
 
@@ -158,6 +175,11 @@ def integrate_environments(
     known = {x for triple in source for x in triple if isinstance(x, URIRef)}
     described_by = {node: i for i, env in enumerate(environments) for node in env.described}
 
+    entities_by_name: dict[str, set[URIRef]] = defaultdict(set)
+    for node in known - set(source.predicates()):
+        if not is_vocabulary(node):
+            entities_by_name[_squash(node)].add(node)
+
     names = _Names()
 
     def key(env_idx: int, uri: URIRef) -> _Name:
@@ -166,11 +188,16 @@ def integrate_environments(
     read = []
     restored: list[str] = []
     for i, (env, answer) in enumerate(zip(environments, answers)):
+        answer = _use_existing_names(env, answer, entities_by_name, known)
         statements, replaces, missing = _read_answer(env, answer, accepted[i], code_to_ns)
         for node in missing:
             for side in (env.side_1, env.side_2):
                 side.interior.cbd(node, target_graph=statements)
         restored += sorted(str(n) for n in missing)
+        for node in env.described:  # the LLM may add texts, never lose the published ones
+            for _, p, o in (*env.onto_1.triples((node, None, None)), *env.onto_2.triples((node, None, None))):
+                if isinstance(o, Literal):
+                    statements.add((node, p, o))
         read.append(statements)
 
         seeds = {URIRef(uri) for al in env.alignments for uri in (al.entity1, al.entity2)}
@@ -182,6 +209,13 @@ def integrate_environments(
             if not own and len(olds) == 1 and name not in known:
                 # Only a new name for an entity described elsewhere: that one keeps its name.
                 names.join((None, olds[0]), (i, name), prefer=(None, olds[0]))
+                continue
+            # A merge with an entity described elsewhere is not this environment's to make,
+            # so relations moved from that entity to *name* are kept on both.
+            for old in set(olds) - set(own):
+                for s, p, _ in source.triples((None, None, old)):
+                    if s in env.described and (s, p, name) in statements:
+                        statements.add((s, p, old))
         if accepted[i]:
             for al in env.alignments:
                 first = (None, URIRef(al.entity1))
@@ -214,6 +248,10 @@ def integrate_environments(
     source_renamed = Graph()
     for triple in source:
         source_renamed.add(renamed(None, triple))
+
+    for s, label in raw.subject_objects(RDFS.label):  # not shown to the LLM
+        if (s_name := URIRef(renames.get(str(s), str(s)))) in known:
+            source_renamed.add((rename(None, s_name), RDFS.label, label))
 
     result = Graph()
     for triple in (*leftover_1, *leftover_2):
