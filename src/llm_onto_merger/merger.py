@@ -193,13 +193,14 @@ class LLMOntologyMerger:
             total_alignments - applied_count,
         )
         published = {new: old for old, new in all_renames.items()}
-        rejected_alignments = [
+        pairs = [
             {
                 "entity1": pair.entity1, "entity2": pair.entity2,
                 "uri1": published.get(pair.entity1, pair.entity1),
                 "uri2": published.get(pair.entity2, pair.entity2),
+                "merged": pair.merged,
             }
-            for pair in integration.pairs if not pair.merged
+            for pair in integration.pairs
         ]
         (out_dir / "alignment_stats.json").write_text(
             json.dumps(
@@ -208,7 +209,8 @@ class LLMOntologyMerger:
                     "applied_count": applied_count,
                     "per_env": merged_flags,
                     "accepted_by_llm": alignment_applied_flags,
-                    "rejected_alignments": rejected_alignments,
+                    "pairs": pairs,
+                    "rejected_alignments": [pair for pair in pairs if not pair["merged"]],
                 },
                 indent=2,
             ),
