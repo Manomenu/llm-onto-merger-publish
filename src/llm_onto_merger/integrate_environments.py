@@ -6,7 +6,7 @@ from collections import defaultdict
 from pydantic import BaseModel, ConfigDict
 from rdflib import OWL, RDF, RDFS, BNode, Graph, Literal, URIRef
 
-from .clean_merge import CleaningReport, clean_new_triples, is_vocabulary
+from .clean_merge import CleaningReport, clean_new_triples, is_vocabulary, squash
 from .extract_environments.merge_environment import MERGED_NS, MergeEnvironment
 from .logger import get_logger
 from .ontology import ALIAS_PREDICATE, decode_alias, encode, local_name
@@ -87,10 +87,6 @@ def _merged_uri(uri: URIRef) -> URIRef:
     return URIRef(MERGED_NS + re.sub(r'[\s<>"{}|\\^`]+', "_", local_name(str(uri))))
 
 
-def _squash(uri: URIRef) -> str:
-    return re.sub(r"[^a-z0-9]", "", local_name(str(uri)).lower())
-
-
 def _joined_names(replaces: dict[URIRef, set[URIRef]], seeds: set[URIRef]) -> set[URIRef]:
     """Names the answer makes one thing with both *seeds*, also through a third name."""
     group = {min(seeds)}
@@ -104,16 +100,15 @@ def _joined_names(replaces: dict[URIRef, set[URIRef]], seeds: set[URIRef]) -> se
 def _use_existing_names(
     env: MergeEnvironment, answer: Graph, by_name: dict[str, set[URIRef]], known: set[URIRef]
 ) -> Graph:
-    """Replace an invented entity by the source entity of the same name, if there is
-    exactly one (first in this environment, then anywhere).  LLMs often write an existing
-    entity with the namespace code of new ones."""
+    """Replace an invented entity by the source entity of the same name, preferably one
+    this environment describes.  LLMs often write an existing entity with the namespace
+    code of new ones; keeping both would add a duplicate."""
     named = {s for s, _, _ in answer.triples((None, _ALIAS, None))}
     existing: dict = {}
     for node in {x for s, _, o in answer for x in (s, o) if isinstance(x, URIRef)} - named - known:
-        same = by_name.get(_squash(node), set())
-        near = same & env.described or same
-        if len(near) == 1 and not is_vocabulary(node):
-            existing[node] = next(iter(near))
+        same = by_name.get(squash(node), set())
+        if same and not is_vocabulary(node):
+            existing[node] = min(same & env.described or same)
     result = Graph()
     for s, p, o in answer:
         result.add((existing.get(s, s), p, existing.get(o, o)))
@@ -178,7 +173,12 @@ def integrate_environments(
     entities_by_name: dict[str, set[URIRef]] = defaultdict(set)
     for node in known - set(source.predicates()):
         if not is_vocabulary(node):
-            entities_by_name[_squash(node)].add(node)
+            entities_by_name[squash(node)].add(node)
+
+    annotations = {
+        p for p in source.subjects(RDF.type, OWL.AnnotationProperty)
+        if isinstance(p, URIRef) and not is_vocabulary(p)
+    }
 
     names = _Names()
 
@@ -194,10 +194,10 @@ def integrate_environments(
             for side in (env.side_1, env.side_2):
                 side.interior.cbd(node, target_graph=statements)
         restored += sorted(str(n) for n in missing)
-        for node in env.described:  # the LLM may add texts, never lose the published ones
-            for _, p, o in (*env.onto_1.triples((node, None, None)), *env.onto_2.triples((node, None, None))):
-                if isinstance(o, Literal):
-                    statements.add((node, p, o))
+        for triple in (*env.onto_1, *env.onto_2):
+            # The LLM may add annotations, never lose the published ones.
+            if triple[0] in env.described and (isinstance(triple[2], Literal) or triple[1] in annotations):
+                statements.add(triple)
         read.append(statements)
 
         seeds = {URIRef(uri) for al in env.alignments for uri in (al.entity1, al.entity2)}
@@ -206,10 +206,9 @@ def integrate_environments(
             own = [old for old in olds if old in env.described or old in seeds]
             for old in own:
                 names.join(key(i, name), (None, old), prefer=key(i, name))
-            if not own and len(olds) == 1 and name not in known:
+            if olds and not own and name not in known:
                 # Only a new name for an entity described elsewhere: that one keeps its name.
                 names.join((None, olds[0]), (i, name), prefer=(None, olds[0]))
-                continue
             # A merge with an entity described elsewhere is not this environment's to make,
             # so relations moved from that entity to *name* are kept on both.
             for old in set(olds) - set(own):
@@ -227,7 +226,7 @@ def integrate_environments(
     )}
     by_name: dict[str, set[URIRef]] = defaultdict(set)
     for p in properties:
-        by_name[_squash(p)].add(final.get((None, p), p))
+        by_name[squash(p)].add(final.get((None, p), p))
 
     def rename(env_idx: int | None, node, is_predicate: bool = False):
         if not isinstance(node, URIRef):
@@ -238,7 +237,7 @@ def integrate_environments(
             return node
         if (env_idx, node) in final:
             return final[env_idx, node]
-        same = by_name.get(_squash(node), set()) if is_predicate else set()
+        same = by_name.get(squash(node), set()) if is_predicate else set()
         return next(iter(same)) if len(same) == 1 else _merged_uri(node)
 
     def renamed(env_idx: int | None, triple):
