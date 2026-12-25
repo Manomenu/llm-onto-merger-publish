@@ -2,7 +2,7 @@ import itertools
 import string
 from collections import deque
 
-from rdflib import OWL, RDF, RDFS, XSD, BNode, Graph, URIRef
+from rdflib import OWL, RDF, RDFS, XSD, BNode, Graph, Literal, URIRef
 
 from ..alignment.alignment import Alignment
 from ..ontology import entity_to_string, graph_to_string, namespace_of, render_kg2code_preamble
@@ -166,6 +166,15 @@ class MergeEnvironment:
                 graph.cbd(node, target_graph=body)
             result[label] = (node, body)
         return result
+
+    def literals(self) -> dict[tuple[URIRef, str], Literal]:
+        """(predicate, text) → original literal, for every text in the prompt."""
+        return {
+            (p, str(o)): o
+            for graph in (self.onto_1, self.onto_2, self.border1_graph, self.border2_graph)
+            for _, p, o in sorted(graph.triples((None, None, None)), key=lambda t: t[2].n3())
+            if isinstance(o, Literal)
+        }
 
     def _render_context(self, side: Side, room: int) -> str:
         """Render the neighbours of the described entities as Entity declarations.

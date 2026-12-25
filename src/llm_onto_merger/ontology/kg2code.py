@@ -284,11 +284,14 @@ def entities_to_graph(
     entities: list[Entity],
     code_to_ns: dict[str, str],
     expressions: dict[str, tuple[BNode, Graph]],
+    literals: dict[tuple[URIRef, str], Literal],
 ) -> tuple[Graph, DropReport]:
     """Reconstruct an rdflib Graph from LLM-returned Entity list.
 
     An object starting with a label from *expressions* ('_:eN' → node and body, see
     MergeEnvironment.expressions) becomes that original anonymous expression.
+    A text that *literals* has for the same predicate becomes that original literal,
+    with its datatype and language, which the prompt does not show.
     Every URI element is decoded via code_to_ns.  Unknown codes fall back to
     Literal; triples whose subject or predicate does not decode as URIRef are
     dropped with a warning.  Returns (graph, drop_report).
@@ -333,7 +336,7 @@ def entities_to_graph(
                 o, body = expressions[label[0]]
             else:
                 body = Graph()
-                o = _decode(o_coded, code_to_ns)
+                o = literals.get((p, o_coded)) or _decode(o_coded, code_to_ns)
             if isinstance(p, URIRef) and predicate_serializable(p):
                 graph.add((subj, p, o))
                 graph += body

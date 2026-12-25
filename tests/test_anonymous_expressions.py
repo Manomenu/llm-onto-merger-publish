@@ -85,7 +85,8 @@ def _merge(tmp_path, edit=lambda entities, ns_to_code: entities, max_chars=15_00
     envs, left_1, left_2, code_to_ns, ns_to_code = _environments(onto_1, onto_2, max_chars)
     graphs = [
         entities_to_graph(
-            edit(_answer(env.to_string()[0]), ns_to_code), code_to_ns, env.expressions()
+            edit(_answer(env.to_string()[0]), ns_to_code), code_to_ns, env.expressions(),
+            env.literals(),
         )[0]
         for env in envs
     ]

@@ -91,6 +91,16 @@ def _squash(uri: URIRef) -> str:
     return re.sub(r"[^a-z0-9]", "", local_name(str(uri)).lower())
 
 
+def _joined_names(replaces: dict[URIRef, set[URIRef]], seeds: set[URIRef]) -> set[URIRef]:
+    """Names the answer makes one thing with both *seeds*, also through a third name."""
+    group = {min(seeds)}
+    while True:
+        more = {x for n, olds in replaces.items() if group & (names := olds | {n}) for x in names}
+        if more <= group:
+            return group if seeds <= group else set()
+        group |= more
+
+
 def _read_answer(
     env: MergeEnvironment, answer: Graph, accepted: bool, code_to_ns: dict[str, str]
 ) -> tuple[Graph, dict[URIRef, set[URIRef]], set[URIRef]]:
@@ -108,10 +118,12 @@ def _read_answer(
     seeds = {URIRef(uri) for al in env.alignments for uri in (al.entity1, al.entity2)}
     if not accepted:
         # The pair was rejected, so an answer that still merges it is not followed there.
-        for name in [n for n, olds in replaces.items() if len(seeds & (olds | {n})) == 2]:
-            replaces[name] -= seeds
+        joined = _joined_names(replaces, seeds)
+        for name in sorted(joined):
+            replaces.pop(name, None)
             for triple in [t for t in statements if name in (t[0], t[2])]:
                 statements.remove(triple)
+        if joined:
             for triple in (*env.onto_1, *env.onto_2):
                 if triple[2] in seeds:
                     statements.add(triple)

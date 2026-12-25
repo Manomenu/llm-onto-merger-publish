@@ -57,7 +57,9 @@ def _integrate(tmp_path, accepted, change="", remove=(), **kwargs):
     envs, left, code_to_ns, raw, renames = _extract(tmp_path, **kwargs)
     answers = []
     for env in envs:
-        answer, _ = entities_to_graph(_answer(env.to_string()[0]), code_to_ns, env.expressions())
+        answer, _ = entities_to_graph(
+            _answer(env.to_string()[0]), code_to_ns, env.expressions(), env.literals()
+        )
         for triple in list(answer):
             if {triple[0], triple[2]} & {URIRef(r) for r in remove}:
                 answer.remove(triple)
@@ -129,6 +131,13 @@ def test_unchanged_rejected_input_comes_back_under_its_published_names(tmp_path)
     assert not result.pairs[0].merged
 
 
+def test_texts_keep_their_language_and_datatype(tmp_path):
+    raw, result = _integrate(tmp_path, accepted=False, first=FIRST + """
+        a:Organ rdfs:comment "Organ"@en ; a:size 3 ; a:source "http://example.org/Organ" .""")
+
+    assert _named(result.ontology) == _named(raw)
+
+
 def test_accepted_pair_is_merged_even_if_the_answer_kept_both(tmp_path):
     _, result = _integrate(tmp_path, accepted=True)
 
@@ -151,6 +160,23 @@ def test_rejected_pair_stays_apart_even_if_the_answer_merged_it(tmp_path):
     assert not result.pairs[0].merged
     assert _named(raw) <= _named(result.ontology)
     assert URIRef(M + "Lung") not in result.ontology.all_nodes()
+
+
+def test_rejected_pair_stays_apart_even_if_joined_through_a_third_name(tmp_path):
+    raw, result = _integrate(
+        tmp_path, accepted=False, remove=[A + "Lung", B + "Lung"],
+        change="""a:Lung a owl:Class ; m:alias "ac;;Lung" .
+                  m:Lung a owl:Class ; m:alias "aa;;Lung" .""",
+    )
+
+    assert not result.pairs[0].merged
+    assert _named(raw) <= _named(result.ontology)
+    m_lung = _integrate(
+        tmp_path, accepted=False, remove=[A + "Lung", B + "Lung"],
+        change="""m:Lung a owl:Class ; m:alias "aa;;Lung" .
+                  m:Other a owl:Class ; m:alias "aa;;Lung", "ac;;Lung" .""",
+    )[1]
+    assert not m_lung.pairs[0].merged
 
 
 def test_entity_missing_from_the_answer_keeps_its_description(tmp_path):

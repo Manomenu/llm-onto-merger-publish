@@ -21,7 +21,8 @@ uv run llm-onto-merger --base base.owl --candidate candidate.owl --output out/
 ```
 
 CLI options: `--alignment-tool` (default `aml`), `--output`, `--max-env-chars`,
-`--parallel-llm-request-count`, `--model` (switches to OpenRouter), `--run-nonce`.
+`--parallel-llm-request-count`, `--model` (switches to OpenRouter), `--run-nonce`,
+`--replay` (integrate stored LLM answers again).
 Full list: `uv run llm-onto-merger --help`.
 
 ## What gets produced
