@@ -1,0 +1,221 @@
+"""Decide which triples the LLM added are kept.
+
+More relations are not better: a triple that says nothing new or nothing about the
+domain is dropped here, with the reason recorded.  Triples of the source ontologies
+are never dropped.
+"""
+
+import re
+from collections import Counter, defaultdict
+
+from pydantic import BaseModel
+from rdflib import OWL, RDF, RDFS, SKOS, XSD, BNode, Graph, Literal, URIRef
+
+from .ontology import local_name
+
+_PROPERTY_TYPES = (OWL.ObjectProperty, OWL.DatatypeProperty, OWL.AnnotationProperty, RDF.Property)
+# Predicates whose object must be an entity, never text.
+_AXIOMS = frozenset({
+    RDF.type, RDFS.subClassOf, RDFS.subPropertyOf, RDFS.domain, RDFS.range, OWL.disjointWith,
+    OWL.equivalentClass, OWL.equivalentProperty, OWL.inverseOf, OWL.sameAs,
+})
+_TAUTOLOGIES_ON_SELF = _AXIOMS - {RDF.type, OWL.inverseOf}
+_ANNOTATIONS = (RDFS.comment, RDFS.label)
+# Section headers of our own prompt that a model may take for entities.
+_PROMPT_SECTIONS = frozenset({
+    "Border", "Border_1", "Border_2", "BorderEntity", "Border_Entity", "Ontology_1", "Ontology_2",
+    "Merged_Ontology", "Alignment", "Alignments",
+})
+Triple = tuple
+
+
+class DroppedTriple(BaseModel):
+    reason: str
+    triple: tuple[str, str, str]
+
+
+class CleaningReport(BaseModel):
+    dropped: list[DroppedTriple] = []
+    # Classes that the sources and accepted merges alone put under two disjoint classes.
+    contradictions_left: list[str] = []
+
+    def drop(self, reason: str, triple: Triple) -> None:
+        self.dropped.append(DroppedTriple(reason=reason, triple=tuple(map(str, triple))))
+
+    def counts(self) -> dict[str, int]:
+        return dict(sorted(Counter(d.reason for d in self.dropped).items()))
+
+
+def is_vocabulary(uri: URIRef) -> bool:
+    """True for a term that RDF, RDFS, OWL, SKOS or XSD really defines."""
+    return any(uri in namespace for namespace in (RDF, RDFS, OWL, SKOS, XSD))
+
+
+def _is_fake_thing(uri: URIRef) -> bool:
+    return uri != OWL.Thing and local_name(str(uri)).lower() in ("thing", "owl_thing")
+
+
+class _Hierarchy:
+    """Named-class subsumptions that can grow, with reachability."""
+
+    def __init__(self, edges) -> None:
+        self.up: dict[URIRef, set[URIRef]] = defaultdict(set)
+        self.down: dict[URIRef, set[URIRef]] = defaultdict(set)
+        for sub, sup in edges:
+            self.add(sub, sup)
+
+    def add(self, sub, sup) -> None:
+        self.up[sub].add(sup)
+        self.down[sup].add(sub)
+
+    def remove(self, sub, sup) -> None:
+        self.up[sub].discard(sup)
+        self.down[sup].discard(sub)
+
+    @staticmethod
+    def _closure(start, step) -> set[URIRef]:
+        seen, stack = {start}, [start]
+        while stack:
+            for node in step.get(stack.pop(), ()):
+                if node not in seen:
+                    seen.add(node)
+                    stack.append(node)
+        return seen
+
+    def above(self, node) -> set[URIRef]:
+        """*node* and everything it is a subclass of."""
+        return self._closure(node, self.up)
+
+    def below(self, node) -> set[URIRef]:
+        """*node* and all its subclasses."""
+        return self._closure(node, self.down)
+
+
+def _part_whole(source: Graph) -> _Hierarchy:
+    """part → whole pairs that the sources state, as triples or as restrictions."""
+    def is_part_of(prop) -> bool:
+        return re.sub(r"[^a-z]", "", local_name(str(prop)).lower()) in ("partof", "ispartof")
+
+    pairs = [(s, o) for s, p, o in source if isinstance(o, URIRef) and is_part_of(p)]
+    for sub, node in source.subject_objects(RDFS.subClassOf):
+        if isinstance(node, BNode) and is_part_of(source.value(node, OWL.onProperty)):
+            pairs += [(sub, whole) for whole in source.objects(node, OWL.someValuesFrom)]
+    return _Hierarchy((a, b) for a, b in pairs if isinstance(a, URIRef) and isinstance(b, URIRef))
+
+
+def _named_edges(graph: Graph) -> list[tuple[URIRef, URIRef]]:
+    return [
+        (s, o) for s, o in graph.subject_objects(RDFS.subClassOf)
+        if isinstance(s, URIRef) and isinstance(o, URIRef) and s != o and o != OWL.Thing
+    ]
+
+
+def _meaningless(triple: Triple, source: Graph, known: set, declared: set, classes: set) -> str | None:
+    """Why a new triple is not a statement about the domain, or None if it is one."""
+    s, p, o = triple
+    if s == o and p in _TAUTOLOGIES_ON_SELF:
+        return "says a thing about itself"
+    if p in _AXIOMS and isinstance(o, Literal):
+        return "text in place of an entity"
+    if any(isinstance(x, URIRef) and local_name(str(x)) in _PROMPT_SECTIONS and x not in known
+           for x in triple):
+        return "prompt section taken for an entity"
+    # rdf:type owl:Class and the like: the object is vocabulary, the statement a declaration.
+    if any(x == OWL.Thing or (isinstance(x, URIRef) and _is_fake_thing(x) and x not in known)
+           for x in (s, o)):
+        return "relation to owl:Thing"
+    if p in classes:
+        return "class used as a relation"
+    if any(isinstance(x, URIRef) and x not in known and x not in declared and not is_vocabulary(x)
+           for x in (s, o)):
+        return "entity that nothing describes"
+    return None
+
+
+def clean_new_triples(source: Graph, new: list[Triple]) -> tuple[list[Triple], CleaningReport]:
+    """Split *new* triples into kept ones and dropped ones (recorded in the report).
+
+    *source* holds the triples that come from the input ontologies, already under the
+    names used in the result.  The order of *new* decides which of two equally good
+    triples stays, so it must be the same in every run.
+    """
+    report = CleaningReport()
+    known = {x for triple in source for x in triple if isinstance(x, URIRef)}
+    declared = {s for s, p, _ in new if p in (RDF.type, RDFS.subClassOf, RDFS.subPropertyOf)}
+    properties = set(source.predicates()) | {
+        s for t in _PROPERTY_TYPES for s in source.subjects(RDF.type, t)
+    }
+    classes = (set(source.subjects(RDF.type, OWL.Class)) | set(source.subjects(RDFS.subClassOf))) - properties
+
+    kept: list[Triple] = []
+    subclass: list[Triple] = []
+    disjoint: list[Triple] = []
+    annotated = {(s, p) for p in _ANNOTATIONS for s in source.subjects(p)}
+    for triple in new:
+        s, p, o = triple
+        if reason := _meaningless(triple, source, known, declared, classes):
+            report.drop(reason, triple)
+        elif p in _ANNOTATIONS:
+            if (s, p) in annotated:
+                report.drop("entity already has this annotation", triple)
+            else:
+                annotated.add((s, p))
+                kept.append(triple)
+        elif p == RDFS.subClassOf and isinstance(o, URIRef):
+            subclass.append(triple)
+        elif p == OWL.disjointWith and isinstance(o, URIRef):
+            disjoint.append(triple)
+        else:
+            kept.append(triple)
+
+    hierarchy = _Hierarchy(_named_edges(source))
+    parts = _part_whole(source)
+    apart: dict[URIRef, set[URIRef]] = defaultdict(set)
+    for a, b in source.subject_objects(OWL.disjointWith):
+        apart[a].add(b)
+        apart[b].add(a)
+
+    def contradicts(sub: set, sup: set) -> bool:
+        """Do these two sets of superclasses hold two disjoint classes?"""
+        return any(apart[x] & sub for x in sup if x in apart)
+
+    report.contradictions_left = sorted(
+        str(c) for c in list(hierarchy.up) if contradicts(above := hierarchy.above(c), above)
+    )
+
+    accepted = []
+    for triple in subclass:
+        sub, _, sup = triple
+        above_sup = hierarchy.above(sup)
+        if sup in parts.above(sub) or sub in parts.above(sup):
+            report.drop("part written as a kind", triple)
+        elif sub in above_sup:
+            report.drop("closes a cycle", triple)
+        elif sup in hierarchy.above(sub):
+            report.drop("follows from other relations", triple)
+        elif any(contradicts(hierarchy.above(c), above_sup) for c in hierarchy.below(sub)):
+            report.drop("contradicts disjoint classes", triple)
+        else:
+            hierarchy.add(sub, sup)
+            accepted.append(triple)
+    for triple in accepted:  # a later edge may have made an earlier one redundant
+        sub, _, sup = triple
+        hierarchy.remove(sub, sup)
+        if sup in hierarchy.above(sub):
+            report.drop("follows from other relations", triple)
+        else:
+            hierarchy.add(sub, sup)
+            kept.append(triple)
+
+    for triple in disjoint:
+        a, _, b = triple
+        above_b = hierarchy.above(b)
+        if contradicts(hierarchy.above(a), above_b):
+            report.drop("follows from other relations", triple)
+        elif hierarchy.below(a) & hierarchy.below(b):
+            report.drop("contradicts disjoint classes", triple)
+        else:
+            apart[a].add(b)
+            apart[b].add(a)
+            kept.append(triple)
+    return kept, report

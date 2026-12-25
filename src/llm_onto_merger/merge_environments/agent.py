@@ -84,7 +84,8 @@ def _build_instructions(ns_to_code: dict[str, str], code_to_ns: dict[str, str]) 
 
         Structural coherence
         - no logical inconsistencies should be created in Merged_Ontology. For example, a class cannot be a subclass of two disjoint classes.
-        - Every named class in Merged_Ontology MUST have at least one explicit `{rdfs}::subClassOf` parent. There must be no orphan classes.
+        - Give a class a `{rdfs}::subClassOf` parent when domain knowledge supports one. A class without a justified parent stays a root: do not invent a general class such as "Thing" for it.
+        - `{rdfs}::subClassOf` means "every A is a B". A part is not a kind of its whole: a lung lobe is part of a lung, not a lung. Use a part-of relation for parts, never `{rdfs}::subClassOf`.
         - get rid of is-a cycles if they exist, because it would mean, that none of such classes can have instances.
 
         Domain coherence
@@ -109,7 +110,7 @@ def _build_instructions(ns_to_code: dict[str, str], code_to_ns: dict[str, str]) 
         - Merged_Ontology MUST introduce new relations between entities from different ontologies (cross-ontology relations) whenever they are domain-justified. This is the important purpose of merging.
         For every pair of classes (A from Ontology_1, B from Ontology_2) where A is a specialization of B (or vice versa) based on domain knowledge, you MUST add the corresponding `{rdfs}::subClassOf` triple. For example, "Animal" in Ontology_1 and "Cat" in Ontology_2 → add ('Cat', '{rdfs}::subClassOf', 'Animal').
         For example, a pair of classes that share domain-relevant relations beyond `{rdfs}::subClassOf` (part-of, member-of, has-property), can have the corresponding object/data properties introduced.
-        A merge that produces no cross-ontology relations beyond the input alignments is a failure — at minimum, the alignment-implied connections must be transitively extended.
+        Correctness matters more than quantity: add a relation only if a domain expert would accept it, and do not state what already follows from other relations.
 
         Conciseness
         - No two entities in Merged_Ontology should share the same local name. If two entities from different ontologies have the same local name, you must either:
@@ -138,7 +139,7 @@ def _build_instructions(ns_to_code: dict[str, str], code_to_ns: dict[str, str]) 
           * anonymous expressions (`_:eN [...]`) — keep each one on its entity (or on the entity that replaces it) by repeating the triple with the label `_:eN` as the object. Drop one only if it is wrong in the domain.
 
         Hierarchy integration quality
-        - Merged_Ontology is of higher quality if there is more "is-a" relations between entities from Ontology_1 and Ontology_2 in Merged_Ontology.
+        - Connect the hierarchies of Ontology_1 and Ontology_2 with "is-a" relations where they hold.
         - Prefer deep hierarchies over flat ones: where domain knowledge supports it, introduce intermediate classes so the average path
           from root to a leaf is longer (a hierarchy with depth 3-4 is generally better than depth 1).
 
@@ -149,9 +150,9 @@ def _build_instructions(ns_to_code: dict[str, str], code_to_ns: dict[str, str]) 
 
         Besides good ontology qualities merged ontology should also meet other mandatory
         requirements related to Border_1 and Border_2:
-        - Merged_Ontology should contain a relation to/from every entity from Border_1 and Border_2.
-        - You can modify relations, create more of them, but need to keep border entites in a relation.
-        - Border entity names should be preserved in Merged_Ontology, do not change their URIs also.
+        - Border entities are neighbours shown for context; another request describes them. Do not repeat their triples, and do not add comments, labels or aliases to them.
+        - You may add new relations between border entities and the entities of Ontology_1 and Ontology_2, using the border entity's URI unchanged.
+        - Return every entity of [Ontology_1] and [Ontology_2] in Merged_Ontology (or the entity that replaces it, with its alias).
         """
 
 

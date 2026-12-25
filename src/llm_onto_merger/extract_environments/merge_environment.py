@@ -89,52 +89,73 @@ class MergeEnvironmentConfig:
         self.max_chars = max_chars
 
 
+class Side:
+    """What an environment holds of one ontology."""
+
+    def __init__(self, full: Graph) -> None:
+        self.full = full
+        # Entities this environment describes, and their triples.  No other
+        # environment describes them.
+        self.described: set[URIRef] = set()
+        self.interior = Graph()
+        # Their neighbours: descriptions copied for context, and the queue of those
+        # that may still become described here.
+        self.context = Graph()
+        self.seen: set[URIRef] = set()
+        self.queue: deque[URIRef] = deque()
+
+
 class MergeEnvironment:
     def __init__(
         self,
-        onto_1: Graph,
-        onto_2: Graph,
+        side_1: Side,
+        side_2: Side,
         alignments: list[Alignment],
-        border1: deque[URIRef] | None = None,
-        border2: deque[URIRef] | None = None,
-        border1_graph: Graph | None = None,
-        border2_graph: Graph | None = None,
-        ns_to_code: dict[str, str] | None = None,
-        code_to_ns: dict[str, str] | None = None,
-        max_chars: int = 10_000,
+        ns_to_code: dict[str, str],
+        code_to_ns: dict[str, str],
+        max_chars: int,
     ) -> None:
-        self.onto_1 = onto_1
-        self.onto_2 = onto_2
+        self.side_1 = side_1
+        self.side_2 = side_2
         self.alignments = alignments
-        self.border1: deque[URIRef] = border1 if border1 is not None else deque()
-        self.border2: deque[URIRef] = border2 if border2 is not None else deque()
-        self.border1_graph: Graph = border1_graph if border1_graph is not None else Graph()
-        self.border2_graph: Graph = border2_graph if border2_graph is not None else Graph()
-        self._ns_to_code: dict[str, str] = ns_to_code or {}
-        self._code_to_ns: dict[str, str] = code_to_ns or {}
+        self._ns_to_code = ns_to_code
+        self._code_to_ns = code_to_ns
         self._max_chars = max_chars
         self._labels: dict[BNode, str] = {}
-        # Track which nodes have been queued into border1/border2 to prevent duplicate
-        # deque entries when new neighbours are discovered during expand_extracted.
-        self._border1_queued: set[URIRef] = set(self.border1)
-        self._border2_queued: set[URIRef] = set(self.border2)
-        # Nodes explicitly placed in interior: seeds (phase 1) + nodes expanded via _expand_one
-        # (phase 2).  Distinct from onto_1/onto_2 subjects because move_entity_triples also
-        # pulls in triples where the seed is the *object*, making border nodes appear as
-        # subjects in the interior graph without having been deliberately expanded.
-        self.expanded_nodes_1: set[URIRef] = set()
-        self.expanded_nodes_2: set[URIRef] = set()
+
+    @property
+    def onto_1(self) -> Graph:
+        return self.side_1.interior
+
+    @property
+    def onto_2(self) -> Graph:
+        return self.side_2.interior
+
+    @property
+    def border1_graph(self) -> Graph:
+        return self.side_1.context
+
+    @property
+    def border2_graph(self) -> Graph:
+        return self.side_2.context
+
+    @property
+    def described(self) -> set[URIRef]:
+        return self.side_1.described | self.side_2.described
 
     @property
     def ns_to_code(self) -> dict[str, str]:
         return self._ns_to_code
 
-    def interior_char_estimate(self) -> int:
-        """Estimate serialized size of the two interior graphs combined."""
-        return (
-            len(graph_to_string(self.onto_1, self._ns_to_code, self._labels))
-            + len(graph_to_string(self.onto_2, self._ns_to_code, self._labels))
+    def _interior_chars(self) -> int:
+        return sum(
+            len(graph_to_string(graph, self._ns_to_code, {})) for graph in (self.onto_1, self.onto_2)
         )
+
+    def room(self) -> int:
+        """Characters left for describing more entities.  A third of the limit is
+        kept for the neighbours' context."""
+        return self._max_chars * 2 // 3 - self._interior_chars()
 
     def expressions(self) -> dict[str, tuple[BNode, Graph]]:
         """Label → (node, body) of every anonymous expression rendered so far."""
@@ -146,27 +167,31 @@ class MergeEnvironment:
             result[label] = (node, body)
         return result
 
-    def _render_border(
-        self, border_graph: Graph, expanded_nodes: set[URIRef], used_chars: int
-    ) -> str:
-        """Render border nodes as Entity declarations, with triples when space allows.
+    def _render_context(self, side: Side, room: int) -> str:
+        """Render the neighbours of the described entities as Entity declarations.
 
-        Nodes in *expanded_nodes* (seeds and phase-2 expansions) are excluded — they
-        appear in [Ontology_N] and must not be duplicated in [Border_N].
+        First only their relations to the described entities, then whole descriptions,
+        each as long as it fits in *room* characters.
         """
-        subjects = sorted(
-            {s for s, _, _ in border_graph if isinstance(s, URIRef)} - expanded_nodes,
-            key=str,
-        )
-        lines = []
-        remaining = self._max_chars - used_chars
-        for subj in subjects:
-            full_line = entity_to_string(subj, border_graph, self._ns_to_code, self._labels)
-            bare_line = entity_to_string(subj, Graph(), self._ns_to_code, self._labels)
-            chosen = full_line if len(full_line) <= remaining else bare_line
-            lines.append(chosen)
-            remaining -= len(chosen) + 1  # +1 for the joining newline
-        return "\n".join(lines)
+        def line(subj: URIRef, graph: Graph) -> str:
+            return entity_to_string(subj, graph, self._ns_to_code, self._labels) + "\n"
+
+        lines: dict[URIRef, str] = {}
+        linked = Graph()
+        for triple in side.context:
+            if triple[2] in side.described:
+                linked.add(triple)
+        neighbours = sorted({s for s in side.context.subjects() if isinstance(s, URIRef)})
+        for graph in (linked, side.context):
+            for subj in neighbours:
+                if (subj, None, None) not in graph:
+                    continue
+                rendered = line(subj, graph)
+                extra = len(rendered) - len(lines.get(subj, ""))
+                if extra <= room:
+                    room -= extra
+                    lines[subj] = rendered
+        return "".join(lines[subj] for subj in sorted(lines))
 
     def to_string(self) -> tuple[str, dict[str, str]]:
         """Serialise the environment as a KG2Code prompt string.
@@ -174,12 +199,15 @@ class MergeEnvironment:
         Every URI is encoded as 'code::LocalName' so the LLM can reconstruct
         full URIs from the response.  Returns (prompt_string, code_to_ns).
         """
-        onto1_str = graph_to_string(self.onto_1, self._ns_to_code, self._labels)
-        onto2_str = graph_to_string(self.onto_2, self._ns_to_code, self._labels)
+        onto1_str, onto2_str = (
+            graph_to_string(graph, self._ns_to_code, self._labels)
+            for graph in (self.onto_1, self.onto_2)
+        )
         alignments_str = "\n".join(al.to_string() for al in self.alignments)
-        base_chars = len(onto1_str) + len(onto2_str) + len(alignments_str)
-        border1_str = self._render_border(self.border1_graph, self.expanded_nodes_1, base_chars)
-        border2_str = self._render_border(self.border2_graph, self.expanded_nodes_2, base_chars + len(border1_str))
+        # Each side gets half of the free space for its neighbours.
+        room = (self._max_chars - self._interior_chars() - len(alignments_str)) // 2
+        border1_str = self._render_context(self.side_1, room)
+        border2_str = self._render_context(self.side_2, room)
         text = f"""
             {render_kg2code_preamble(self._ns_to_code)}
 

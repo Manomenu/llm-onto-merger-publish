@@ -28,6 +28,7 @@ from llm_onto_merger.ontology import (
     local_name,
     save_ontology,
 )
+from llm_onto_merger.run_info import collect_run_info
 from llm_onto_merger.settings import settings
 
 log = get_logger(__name__)
@@ -41,6 +42,9 @@ class LLMOntologyMerger:
     ) -> None:
         out_dir = Path(args.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "run_info.json").write_text(
+            collect_run_info(args).model_dump_json(indent=2), encoding="utf-8"
+        )
 
         onto_1, renames_1 = create_ontology(Path(args.base_path))
         onto_2, renames_2 = create_ontology(Path(args.candidate_path))
@@ -163,26 +167,37 @@ class LLMOntologyMerger:
 
         log.info(merger.cost_tracker.summary())
 
-        applied_count = sum(alignment_applied_flags)
-        total_alignments = len(alignment_applied_flags)
+        integration = integrate_environments(
+            merge_environments, merged_environments, alignment_applied_flags,
+            onto_1_leftover, onto_2_leftover, code_to_ns,
+            raw_1 + raw_2, all_renames,
+        )
+        # Counted in the result, not in what the LLM declared.
+        merged_flags = [pair.merged for pair in integration.pairs]
+        applied_count = sum(merged_flags)
+        total_alignments = len(merged_flags)
         log.info(
-            "Alignment application summary: %d/%d applied by LLM (%d rejected)",
+            "Alignment application summary: %d/%d pairs merged (%d kept apart)",
             applied_count,
             total_alignments,
             total_alignments - applied_count,
         )
+        published = {new: old for old, new in all_renames.items()}
         rejected_alignments = [
-            {"entity1": al.entity1, "entity2": al.entity2}
-            for i, applied in enumerate(alignment_applied_flags)
-            if not applied
-            for al in merge_environments[i].alignments
+            {
+                "entity1": pair.entity1, "entity2": pair.entity2,
+                "uri1": published.get(pair.entity1, pair.entity1),
+                "uri2": published.get(pair.entity2, pair.entity2),
+            }
+            for pair in integration.pairs if not pair.merged
         ]
         (out_dir / "alignment_stats.json").write_text(
             json.dumps(
                 {
                     "total_alignments": total_alignments,
                     "applied_count": applied_count,
-                    "per_env": alignment_applied_flags,
+                    "per_env": merged_flags,
+                    "accepted_by_llm": alignment_applied_flags,
                     "rejected_alignments": rejected_alignments,
                 },
                 indent=2,
@@ -219,7 +234,7 @@ class LLMOntologyMerger:
                 alignment_applied_flags, out_dir,
             )
 
-        merged_onto = integrate_environments(
-            merged_environments, onto_1_leftover, onto_2_leftover, code_to_ns
+        (out_dir / "integration_report.json").write_text(
+            integration.model_dump_json(indent=2, exclude={"ontology"}), encoding="utf-8"
         )
-        save_ontology(merged_onto, out_dir)
+        save_ontology(integration.ontology, out_dir)
