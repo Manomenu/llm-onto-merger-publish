@@ -733,6 +733,9 @@ def _build_alias_maps(
     # had their underscores removed before joining (NCI_C12472 → NCIC12472,
     # MA_0000009 → MA0000009).  Build a normalized (no-underscore) lookup to
     # reverse-match the split parts against known source entity local names.
+    # Skipped for our own output, where "Molar_Tooth" is a label, not Molar + Tooth.
+    if (None, URIRef(_ALIAS_PRED), None) in g:
+        return old_to_new, new_to_source, uri_to_new_local
     onto1_norm = {loc.replace("_", "").lower(): loc for loc in onto1_locals}
     onto2_norm = {loc.replace("_", "").lower(): loc for loc in onto2_locals}
     _COMERGER_NS = "http://merged#"
@@ -758,6 +761,33 @@ def _build_alias_maps(
             old_to_new[onto1_norm[p2]] = local_name
 
     return old_to_new, new_to_source, uri_to_new_local
+
+
+def _split_names(g: Graph) -> dict[str, str]:
+    """Local names in *g* that claim the same source entity → one shared name.
+
+    Environments are merged separately, so two of them may name one source entity
+    differently (Part_of, part_of) and both record it as an alias. Comparing with
+    the sources needs one name for both; otherwise the result depends on set order.
+    """
+    shared: dict[str, str] = {}
+
+    def find(name: str) -> str:
+        while name in shared:
+            name = shared[name]
+        return name
+
+    first_claim: dict[str, str] = {}
+    claims = {
+        (str(o).partition(";;")[2], _local(s))
+        for s, o in g.subject_objects(URIRef(_ALIAS_PRED))
+        if isinstance(s, URIRef) and isinstance(o, Literal)
+    }
+    for old, new in sorted(claims):
+        a, b = sorted((find(first_claim.setdefault(old, new)), find(new)))
+        if old and a != b:
+            shared[b] = a
+    return {name: find(name) for name in shared}
 
 
 def _compute_self_metrics(
@@ -902,8 +932,13 @@ def _compute_self_metrics(
             g, onto1_locals, onto2_locals, arom_provenance=arom_provenance,
         )
 
+        split_names = _split_names(g)
+
+        def _one_name(local: str) -> str:
+            return split_names.get(local, local)
+
         def _norm(local: str) -> str:
-            return old_to_new.get(local, local)
+            return _one_name(old_to_new.get(local, local))
 
         def _norm_uri(u) -> str:
             """Prefer URI-based aliasing if available — avoids over-mapping
@@ -916,7 +951,7 @@ def _compute_self_metrics(
             return str(u)
 
         def _raw_name(u) -> str:
-            return _local(u) if isinstance(u, URIRef) else str(u)
+            return _one_name(_local(u)) if isinstance(u, URIRef) else str(u)
 
         def _triple_keys(graph: Graph, name) -> set[tuple[str, str, str]]:
             return {
@@ -1018,7 +1053,7 @@ def _compute_self_metrics(
                 and not (_is_both(s) and _is_both(o))  # both↔both excluded (same as CORC rule)
                 and _intra_source(s) is not None
                 and _intra_source(s) == _intra_source(o)
-                and _canon_key(p, _local(s), _local(p), _local(o)) not in union_keys_norm
+                and _canon_key(p, _raw_name(s), _raw_name(p), _raw_name(o)) not in union_keys_norm
                 and _raw_key(s, p, o) not in union_raw
             )
         )
@@ -1033,7 +1068,7 @@ def _compute_self_metrics(
             for s, p, o in g
             if isinstance(s, URIRef) and isinstance(o, URIRef)
             and _is_cross(s, o)
-            and _canon_key(p, _local(s), _local(p), _local(o)) not in union_keys_norm
+            and _canon_key(p, _raw_name(s), _raw_name(p), _raw_name(o)) not in union_keys_norm
             and _raw_key(s, p, o) not in union_raw
         ))
 

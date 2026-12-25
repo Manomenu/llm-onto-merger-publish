@@ -201,6 +201,30 @@ def test_relabelled_input_is_neither_lost_nor_new(tmp_path):
     assert metrics["new_cross_onto_relations_count"] == 0
 
 
+def test_source_names_are_matched_the_same_way_in_every_run():
+    first = Graph().parse(data=PREFIXES + """
+    a:Molar a:part_of a:Mouth ; rdfs:subClassOf a:Organ .
+    a:Crown a:part_of a:Molar .
+    """)
+    second = Graph().parse(data=PREFIXES + """
+    b:Tooth b:Part_of b:Jaw .
+    """)
+    merged = Graph().parse(data=PREFIXES + """
+    @prefix m: <http://merged#> .
+    a:Molar b:Part_of a:Mouth ; rdfs:subClassOf a:Organ .
+    a:Crown m:part_of a:Molar .
+    b:Tooth b:Part_of b:Jaw .
+    m:Molar_Tooth m:alias "zz;;Molar_Tooth" .
+    b:Part_of m:alias "aa;;part_of", "bb;;Part_of" .
+    m:part_of m:alias "aa;;part_of", "bb;;Part_of" .
+    """)
+
+    metrics = _compute_self_metrics(merged, _entities(first), _entities(second), first + second)
+
+    assert metrics["triple_preservation_ratio"] == 1.0
+    assert metrics["new_intra_onto_relations_count"] == 0
+
+
 def test_property_keeps_its_id_when_the_label_cannot_be_a_predicate(tmp_path):
     first = PREFIXES + 'a:P1 a owl:ObjectProperty ; rdfs:label "part (of)" . a:N1 a:P1 a:N2 .'
     onto, _ = create_ontology(_write(tmp_path, first, "")[0])
