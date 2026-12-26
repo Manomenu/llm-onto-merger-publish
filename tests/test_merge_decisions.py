@@ -179,6 +179,34 @@ def test_rejected_pair_stays_apart_even_if_joined_through_a_third_name(tmp_path)
     assert not m_lung.pairs[0].merged
 
 
+def test_merge_never_takes_in_a_second_entity_of_one_ontology(tmp_path):
+    first = FIRST + """ a:Old_Lung a owl:Class ; rdfs:subClassOf a:Obsolete ;
+                          rdfs:comment "retired" ; rdfs:seeAlso a:C1 .
+                        a:Obsolete a owl:Class . a:Smoker_Lung a owl:Class ; rdfs:subClassOf a:Old_Lung ."""
+    raw, result = _integrate(
+        tmp_path, accepted=True, first=first, remove=[A + "Old_Lung"],
+        change="""a:Lung m:alias "ac;;Lung", "aa;;Old_Lung" ; rdfs:subClassOf a:Obsolete ;
+                  rdfs:comment "retired" . a:Smoker_Lung rdfs:subClassOf a:Lung .""",
+    )
+
+    assert result.pairs[0].merged
+    old, obsolete = URIRef(A + "Old_Lung"), URIRef(A + "Obsolete")
+    assert set(result.entity_map) == {A + "C1", B + "Lung"}
+    assert _named(raw.cbd(old)) <= _named(result.ontology)
+    assert (URIRef(A + "C1"), RDFS.subClassOf, obsolete) not in result.ontology
+    assert (URIRef(A + "C1"), RDFS.comment, Literal("retired")) not in result.ontology
+    assert set(result.ontology.objects(URIRef(A + "Smoker_Lung"), RDFS.subClassOf)) == {old}
+
+
+def test_merge_the_matcher_missed_is_followed(tmp_path):
+    _, result = _integrate(
+        tmp_path, accepted=True, remove=[A + "Organ", B + "Body_Part"],
+        change="""m:Organ a owl:Class ; m:alias "aa;;Organ", "ac;;Body_Part" .""",
+    )
+
+    assert result.entity_map[A + "Organ"] == result.entity_map[B + "Body_Part"]
+
+
 def test_entity_missing_from_the_answer_keeps_its_description(tmp_path):
     raw, result = _integrate(tmp_path, accepted=False, remove=[B + "Left_Lung"])
 
