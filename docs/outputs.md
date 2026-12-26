@@ -76,6 +76,9 @@ inputs, reversed, between siblings, random). They can then be checked by:
 
 Read the results next to the controls: they show how often the judge itself is right.
 
+`tests/check_consistency.py` runs the ELK reasoner and lists classes that contradict
+themselves, for the inputs and for the merged ontology.
+
 ---
 
 ## 2. Experimental runs (`tests/article_scenarios/s*.sh` scripts)
