@@ -251,6 +251,7 @@ def test_two_environments_may_use_one_new_name_for_different_things(tmp_path):
     ("a:Lung owl:disjointWith a:Lung", "says a thing about itself"),
     ("a:Organ rdfs:subClassOf owl:Thing", "relation to owl:Thing"),
     ("a:Organ rdfs:subClassOf m:Thing . m:Thing a owl:Class", "relation to owl:Thing"),
+    ("a:Organ rdfs:subClassOf m:Root . m:Root a owl:Class", "relation to owl:Thing"),
     ("a:Lung rdfs:subClassOf 'aj:Organ'", "text in place of an entity"),
     ("a:Lung m:in m:BorderEntity . m:BorderEntity a owl:Class", "prompt section taken for an entity"),
     ("a:Lung a:hasDefinition <http://first.org/a#An_organ_used_for_breathing>",

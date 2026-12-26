@@ -64,7 +64,8 @@ def is_vocabulary(uri: URIRef) -> bool:
 
 
 def _is_fake_thing(uri: URIRef) -> bool:
-    return uri != OWL.Thing and local_name(str(uri)).lower() in ("thing", "owl_thing")
+    """An invented parent of everything, which only repeats what owl:Thing means."""
+    return uri != OWL.Thing and squash(uri) in ("thing", "owlthing", "top", "root", "entity")
 
 
 class _Hierarchy:
