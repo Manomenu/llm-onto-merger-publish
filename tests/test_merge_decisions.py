@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 import pytest
-from rdflib import OWL, RDFS, Graph, Literal, URIRef
+from rdflib import OWL, RDF, RDFS, Graph, Literal, URIRef
 from test_anonymous_expressions import PREFIXES, _answer, _write
 
 from llm_onto_merger.alignment.alignment import Alignment
@@ -368,3 +368,16 @@ def test_new_name_for_context_entities_does_not_become_a_third_entity(tmp_path):
     )
 
     assert URIRef(M + "Organ") not in result.ontology.all_nodes()
+
+
+def test_expression_parts_stay_inside_expressions(tmp_path):
+    raw, result = _integrate(
+        tmp_path, accepted=True,
+        change="""b:Left_Lung a owl:Restriction ; owl:Class b:Left_Lung ; owl:onProperty a:part_of ; owl:someValuesFrom a:Organ .
+                  [] a owl:Restriction ; owl:onProperty a:part_of ; owl:someValuesFrom a:Plant .""",
+    )
+
+    left_lung = URIRef(B + "Left_Lung")
+    assert not {OWL.onProperty, OWL.someValuesFrom, OWL.Class} & set(result.ontology.predicates(left_lung))
+    (restriction,) = result.ontology.subjects(RDF.type, OWL.Restriction)
+    assert (URIRef(A + "Lobe"), RDFS.subClassOf, restriction) in result.ontology
