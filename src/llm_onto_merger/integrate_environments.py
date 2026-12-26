@@ -2,6 +2,7 @@
 
 import re
 from collections import defaultdict
+from collections.abc import Callable
 
 from pydantic import BaseModel, ConfigDict
 from rdflib import OWL, RDF, RDFS, BNode, Graph, Literal, URIRef
@@ -41,7 +42,9 @@ class Integration(BaseModel):
 class _Names:
     """Groups of names for one thing, and the name each group gets."""
 
-    def __init__(self) -> None:
+    def __init__(self, sides: dict[URIRef, set[int]]) -> None:
+        """*sides*: source entity → the input ontologies (1, 2) that describe it."""
+        self._sides = {(None, uri): set(of) for uri, of in sides.items()}
         self._parent: dict[_Name, _Name] = {}
         self._preferred: list[_Name] = []
 
@@ -50,11 +53,21 @@ class _Names:
             name = self._parent[name]
         return name
 
-    def join(self, new: _Name, old: _Name, prefer: _Name) -> None:
+    def join(self, new: _Name, old: _Name, is_given_pair: bool = False) -> bool:
+        """Make two names one.  Refused (False) when that would put two entities of one
+        input ontology together, unless a given pair says so: its authors keep them apart."""
         a, b = self.find(new), self.find(old)
-        if a != b:
-            self._parent[b] = a
-        self._preferred.append(prefer)
+        if a == b:
+            return True
+        sides_a, sides_b = self._sides.get(a, set()), self._sides.get(b, set())
+        if sides_a & sides_b and not is_given_pair:
+            return False
+        self._parent[b] = a
+        self._sides[a] = sides_a | sides_b
+        return True
+
+    def prefer(self, name: _Name) -> None:
+        self._preferred.append(name)
 
     def final(self, taken: set[URIRef]) -> dict[_Name, URIRef]:
         """Name → its group's URI: the first preferred one, unless another group has it.
@@ -115,11 +128,31 @@ def _use_existing_names(
     return result
 
 
+def _undo_merge(
+    statements: Graph, source: Graph, name: URIRef, old: URIRef, others: set[URIRef]
+) -> None:
+    """Give the source triples of *old* back to it, where an answer moved them to *name*.
+    *others*: entities that *name* does stand for."""
+    for s, p, o in list(statements):
+        if s == name and (old, p, o) in source and not any((x, p, o) in source for x in others):
+            statements.remove((s, p, o))
+        elif o == name and (s, p, old) in source and not any((s, p, x) in source for x in others):
+            statements.remove((s, p, o))
+            statements.add((s, p, old))
+    source.cbd(old, target_graph=statements)
+
+
 def _read_answer(
-    env: MergeEnvironment, answer: Graph, accepted: bool, code_to_ns: dict[str, str]
+    env: MergeEnvironment,
+    answer: Graph,
+    accepted: bool,
+    code_to_ns: dict[str, str],
+    source: Graph,
+    join: Callable[[URIRef, URIRef], bool],
 ) -> tuple[Graph, dict[URIRef, set[URIRef]], set[URIRef]]:
     """Split an answer into statements, {name: source entities it replaces}, and the
     described entities whose source description must be used because the answer has none.
+    Merges that *join* refuses are undone.
     """
     statements = Graph()
     replaces: dict[URIRef, set[URIRef]] = defaultdict(set)
@@ -136,6 +169,15 @@ def _read_answer(
         replaces.pop(name, None)
     for triple in [t for t in statements if joined & {t[0], t[2]}]:
         statements.remove(triple)
+    for name in sorted(replaces):
+        own = replaces[name] & (env.described | seeds)
+        for old in sorted(own, key=lambda uri: (uri not in seeds, uri)):
+            if (old, None, None) in source and not join(name, old):
+                replaces[name].remove(old)
+                others = replaces[name] | {name}
+                if accepted and seeds & replaces[name]:
+                    others |= seeds
+                _undo_merge(statements, source, name, old, others)
     gone = set().union(*replaces.values()) if replaces else set()
     missing = {n for n in env.described if n not in gone and (n, None, None) not in statements}
     if joined:
@@ -180,16 +222,28 @@ def integrate_environments(
         if isinstance(p, URIRef) and not is_vocabulary(p)
     }
 
-    names = _Names()
+    sides: dict[URIRef, set[int]] = defaultdict(set)
+    if environments:  # they all hold the same two ontologies
+        for number, side in enumerate((environments[0].side_1, environments[0].side_2), 1):
+            for s in side.full.subjects():
+                sides[s].add(number)
+    names = _Names(sides)
 
     def key(env_idx: int, uri: URIRef) -> _Name:
         return (None, uri) if uri in known else (env_idx, uri)
+
+    for env, is_accepted in zip(environments, accepted):
+        for al in env.alignments if is_accepted else ():
+            names.join((None, URIRef(al.entity1)), (None, URIRef(al.entity2)), is_given_pair=True)
 
     read = []
     restored: list[str] = []
     for i, (env, answer) in enumerate(zip(environments, answers)):
         answer = _use_existing_names(env, answer, entities_by_name, known)
-        statements, replaces, missing = _read_answer(env, answer, accepted[i], code_to_ns)
+        statements, replaces, missing = _read_answer(
+            env, answer, accepted[i], code_to_ns, source,
+            join=lambda name, old, i=i: names.join(key(i, name), (None, old)),
+        )
         for node in missing:
             for side in (env.side_1, env.side_2):
                 side.interior.cbd(node, target_graph=statements)
@@ -204,11 +258,12 @@ def integrate_environments(
         for name in sorted(replaces):
             olds = sorted(replaces[name] & known)
             own = [old for old in olds if old in env.described or old in seeds]
-            for old in own:
-                names.join(key(i, name), (None, old), prefer=key(i, name))
+            if own:
+                names.prefer(key(i, name))
             if olds and not own and name not in known:
                 # Only a new name for an entity described elsewhere: that one keeps its name.
-                names.join((None, olds[0]), (i, name), prefer=(None, olds[0]))
+                names.join((None, olds[0]), (i, name))
+                names.prefer((None, olds[0]))
             # A merge with an entity described elsewhere is not this environment's to make,
             # so relations moved from that entity to *name* are kept on both.
             for old in set(olds) - set(own):
@@ -217,8 +272,7 @@ def integrate_environments(
                         statements.add((s, p, old))
         if accepted[i]:
             for al in env.alignments:
-                first = (None, URIRef(al.entity1))
-                names.join(first, (None, URIRef(al.entity2)), prefer=first)
+                names.prefer((None, URIRef(al.entity1)))
 
     final = names.final(known)
     properties = {p for p in known if (None, p, None) in source or any(
