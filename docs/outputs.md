@@ -58,6 +58,27 @@ of artifacts (verified on a real gpt-oss-20b run):
 | `report.csv` | The same measures machine-readable (`metrics` / `insights` sections), e.g. `ARC`, `cycle_count`, `syntactic_uniqueness_ratio`, `cross_onto_subclassof_count`. |
 | `charts/report_<dimension>.jpg` | **7 charts** — one per quality dimension: `structural_coherence`, `domain_coherence`, `conciseness`, `knowledge_completeness`, `hierarchy_integration_quality`, `understandability`, `accuracy`. |
 
+The report also has a table **Knowledge added and lost** (CSV section `knowledge`),
+computed the same way for every tool from its output: pairs really merged, new
+relations, input subsumptions that no longer hold, statements and descriptions added
+and removed, disjointness. A relation is *new* only if it holds between two concepts
+and does not already follow from the inputs and the merges.
+
+### Are the new relations correct? (separate steps)
+New does not mean correct. `tests/new_knowledge.py --export relations.csv --controls N`
+writes the new relations together with controls whose answer is known (stated in the
+inputs, reversed, between siblings, random). They can then be checked by:
+
+| Script | Judge |
+|--------|-------|
+| `tests/check_with_uberon.py` | Uberon, an independent anatomy ontology (human-mouse only, no LLM) |
+| `tests/judge_new_relations.py` | an LLM from another family than the merging one, blind to the origin; its output has a column for a person's verdict |
+
+Read the results next to the controls: they show how often the judge itself is right.
+
+`tests/check_consistency.py` runs the ELK reasoner and lists classes that contradict
+themselves, for the inputs and for the merged ontology.
+
 ---
 
 ## 2. Experimental runs (`tests/article_scenarios/s*.sh` scripts)

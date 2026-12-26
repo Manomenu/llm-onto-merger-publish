@@ -8,7 +8,7 @@ import ast
 import re
 
 import pytest
-from metrics_def import _compute_self_metrics, _expression_key, _local, _renamed
+from metrics_def import _compute_self_metrics, _expression_key, _local
 from rdflib import OWL, RDF, RDFS, BNode, Graph, URIRef
 
 from llm_onto_merger.alignment.alignment import Alignment
@@ -179,30 +179,6 @@ def test_preservation_ratio_counts_lost_expressions(tmp_path):
 
     named = [s for s in union.subjects() if isinstance(s, URIRef)]
     assert ratio == pytest.approx(1 - 2 / len(named), abs=1e-4)
-
-
-def test_relabelled_input_is_neither_lost_nor_new(tmp_path):
-    first = PREFIXES + """
-    a:N1 a owl:Class ; rdfs:label "Head/Neck" ; rdfs:subClassOf a:N2 ; a:P1 a:N2 .
-    a:N2 a owl:Class ; rdfs:label "Body part" .
-    a:P1 a owl:ObjectProperty ; rdfs:label "part of" .
-    """
-    second = PREFIXES + """
-    b:N1 a owl:Class ; rdfs:label "Trunk" ; rdfs:subClassOf b:N2 .
-    b:N2 a owl:Class ; rdfs:label "Region" .
-    """
-    paths = _write(tmp_path, first, second)
-    loaded = [create_ontology(p) for p in paths]
-    named = [_renamed(Graph().parse(p), renames) for p, (_, renames) in zip(paths, loaded)]
-
-    metrics = _compute_self_metrics(
-        loaded[0][0] + loaded[1][0], _entities(named[0]), _entities(named[1]), named[0] + named[1]
-    )
-
-    assert (URIRef(A + "Head/Neck"), URIRef(A + "part_of"), URIRef(A + "Body_part")) in loaded[0][0]
-    assert metrics["triple_preservation_ratio"] == 1.0
-    assert metrics["new_intra_onto_relations_count"] == 0
-    assert metrics["new_cross_onto_relations_count"] == 0
 
 
 def test_source_names_are_matched_the_same_way_in_every_run():

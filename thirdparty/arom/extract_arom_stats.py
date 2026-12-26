@@ -61,7 +61,10 @@ def _extract_provenance(g: Graph) -> dict[str, dict[str, str]]:
         if not match:
             continue
         onto_n, local = match.group(1), match.group(2)
-        result[str(s)][onto_n] = local
+        # Several entities of one ontology in one merged one: "1", "1_2", "1_3", ...
+        origin, key, number = result[str(s)], onto_n, 2
+        while origin.setdefault(key, local) != local:
+            key, number = f"{onto_n}_{number}", number + 1
     return dict(result)
 
 

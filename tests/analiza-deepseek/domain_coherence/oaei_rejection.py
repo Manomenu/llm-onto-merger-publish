@@ -170,7 +170,9 @@ def _prov_qpairs(stats_path: Path, base_ns: str, cand_ns: str) -> list[tuple[str
     for v in data.get("code_provenance", {}).values():
         u1, u2 = v.get("1_uri"), v.get("2_uri")
         if u1 and u2:
-            out.append((_qual(u1, base_ns, cand_ns), _qual(u2, base_ns, cand_ns)))
+            members = [uri for key, uri in v.items() if key.endswith("_uri")]
+            out += [(_qual(u1, base_ns, cand_ns), _qual(uri, base_ns, cand_ns))
+                    for uri in members if uri != u1]
         elif "1" in v and "2" in v:
             out.append((f"1::{v['1']}", f"2::{v['2']}"))
     return out
@@ -256,11 +258,12 @@ def _merger_rejected_qkeys(run_dir: Path, base_ns: str, cand_ns: str,
     """Pairs the LLM merger explicitly rejected (alignment_stats.json), as qualified
     frozenset keys — used to derive Proposed's accepted set = input − rejected."""
     data = json.loads((run_dir / "alignment_stats.json").read_text(encoding="utf-8"))
-    return {
-        frozenset((_qual(r["entity1"], base_ns, cand_ns, inverse_relabel),
-                   _qual(r["entity2"], base_ns, cand_ns, inverse_relabel)))
-        for r in data.get("rejected_alignments", [])
-    }
+    def key(rejected: dict, n: int) -> str:
+        if f"uri{n}" in rejected:  # published URI; the label-based name can be ambiguous
+            return _qual(rejected[f"uri{n}"], base_ns, cand_ns)
+        return _qual(rejected[f"entity{n}"], base_ns, cand_ns, inverse_relabel)
+
+    return {frozenset((key(r, 1), key(r, 2))) for r in data.get("rejected_alignments", [])}
 
 
 def _method_uf(run_dir: Path, input_qpairs: list[tuple[str, str]],

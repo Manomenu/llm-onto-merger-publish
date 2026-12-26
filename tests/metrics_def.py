@@ -347,24 +347,16 @@ _REGISTRY: dict[str, dict] = {
 # ── rdflib helpers ─────────────────────────────────────────────────────────────
 
 
-def _load_graph(path: str) -> Graph:
-    g = Graph()
-    g.parse(path)
-    for t in list(g.triples((None, _OWL_DISJOINT_WITH, None))):
-        g.remove(t)
-    return g
-
-
-def _renamed(g: Graph, renames: dict[str, str]) -> Graph:
-    """Copy of *g* with every URI replaced per *renames* (full old → new URI)."""
-
-    def new(node):
-        return URIRef(renames.get(str(node), node)) if isinstance(node, URIRef) else node
-
+def _without_disjointness(g: Graph) -> Graph:
     result = Graph()
-    for s, p, o in g:
-        result.add((new(s), new(p), new(o)))
+    for t in g:
+        if t[1] != _OWL_DISJOINT_WITH:
+            result.add(t)
     return result
+
+
+def _load_graph(path: str) -> Graph:
+    return _without_disjointness(Graph().parse(path))
 
 
 def _expression_key(g: Graph, node: BNode, name) -> str:
@@ -799,10 +791,6 @@ def _compute_self_metrics(
     applied_alignments_count: int | None = None,
 ) -> dict[str, float]:
     """Metrics of *g*, compared with *union* where a metric needs the sources.
-
-    For a graph built from create_ontology output, *union* and the entity sets must
-    carry the same label-based names (see _renamed), or unchanged triples count as
-    lost and as new.
     """
     cls = _classes(g)
     prop = _properties(g)

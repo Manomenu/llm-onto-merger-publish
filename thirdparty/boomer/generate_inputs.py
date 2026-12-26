@@ -9,6 +9,7 @@ Three matchers supported (mutually exclusive):
 
 Outputs in --artifacts-dir:
   combined.owl   — axiom union of both inputs (rdflib union, RDF/XML).
+  namespaces.json — {namespace in Boomer's inputs: original one}, where they differ.
   prefixes.yaml  — every unique namespace gets a short prefix.  Well-known
                    namespaces (rdf, rdfs, owl, xsd, ...) get canonical names.
   ptable.tsv     — Boomer format (no header):
@@ -27,6 +28,7 @@ Usage:
 
 import argparse
 import asyncio
+import json
 import os
 import re
 import sys
@@ -83,57 +85,44 @@ def _collect_namespaces(graphs: list[Graph]) -> set[str]:
     return namespaces
 
 
-def _filter_substring_namespaces(namespaces: set[str]) -> set[str]:
-    """Remove namespaces until no one is a lexical substring of another.
-
-    Boomer requires this strictly (not just prefix-free).  Two resolution rules:
-    - Prefix case  (B starts with A, A shorter): drop A — B is more specific.
-    - Embedded case (A appears inside B but B doesn't start with A): drop B —
-      it's a malformed/intermediate URI that happens to embed a real namespace.
-    Iterates until stable (handles chains).
-    """
-    result = set(namespaces)
-    changed = True
-    while changed:
-        changed = False
-        current = sorted(result, key=len)
-        for a in current:
-            if a not in result:
-                continue
-            for b in current:
-                if a is b or b not in result or a == b:
-                    continue
-                if a in b:
-                    if b.startswith(a):
-                        result.discard(a)  # prefix case: a is too short, drop it
-                    else:
-                        result.discard(b)  # embedded case: b is malformed, drop it
-                    changed = True
-                    break
-            if changed:
-                break
+def _build_prefix_map(namespaces: set[str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for ns in sorted(namespaces):
+        base = prefix = _derive_prefix(ns)
+        suffix = 2
+        while prefix in result:
+            prefix = f"{base}{suffix}"
+            suffix += 1
+        result[prefix] = ns
     return result
 
 
-def _build_prefix_map(namespaces: set[str]) -> dict[str, str]:
-    filtered = _filter_substring_namespaces(namespaces)
-    dropped = namespaces - filtered
-    if dropped:
-        print(
-            f"  → dropped {len(dropped)} substring-namespace(s) "
-            f"(Boomer constraint): {sorted(dropped)}"
-        )
-    result: dict[str, str] = {}
-    used: set[str] = set()
-    for ns in sorted(filtered):
-        base = _derive_prefix(ns)
-        prefix = base
-        suffix = 2
-        while prefix in used:
-            prefix = f"{base}{suffix}"
-            suffix += 1
-        used.add(prefix)
-        result[prefix] = ns
+def boomer_namespaces(prefix_to_ns: dict[str, str]) -> dict[str, str]:
+    """Namespace → the one it gets in Boomer's inputs.
+
+    Boomer requires that no namespace is part of another one, which real ontologies
+    break (.../swo/ and .../swo/license/).  Such namespaces are replaced for the run;
+    apply_boomer.py restores them, so no entity is left out.
+    """
+    namespaces = list(prefix_to_ns.values())
+    return {
+        ns: f"http://boomer.input/{prefix}#"
+        if any(ns != other and (ns in other or other in ns) for other in namespaces)
+        and ns not in _KNOWN_PREFIXES else ns
+        for prefix, ns in prefix_to_ns.items()
+    }
+
+
+def _in_namespaces(graph: Graph, new_namespaces: dict[str, str]) -> Graph:
+    def new(node):
+        if not isinstance(node, URIRef):
+            return node
+        ns = _namespace(str(node))
+        return URIRef(new_namespaces.get(ns, ns) + str(node)[len(ns):])
+
+    result = Graph()
+    for triple in graph:
+        result.add(tuple(map(new, triple)))
     return result
 
 
@@ -148,20 +137,6 @@ def _curie(uri: str, ns_to_prefix: dict[str, str]) -> str | None:
 
 def _entity_subjects(g: Graph) -> set[URIRef]:
     return {s for s in g.subjects() if isinstance(s, URIRef)}
-
-
-def _write_combined(onto1: Path, onto2: Path, out: Path) -> tuple[Graph, Graph]:
-    g1 = Graph()
-    g1.parse(str(onto1))
-    g2 = Graph()
-    g2.parse(str(onto2))
-    combined = Graph()
-    for t in g1:
-        combined.add(t)
-    for t in g2:
-        combined.add(t)
-    combined.serialize(destination=str(out), format="xml")
-    return g1, g2
 
 
 def _write_prefixes(prefix_to_ns: dict[str, str], out: Path) -> None:
@@ -330,16 +305,19 @@ def main() -> None:
     ptable_path = args.artifacts_dir / "ptable.tsv"
 
     print(f"[generate_inputs] loading + uniting axioms → {combined_path}")
-    g1, g2 = _write_combined(args.onto1, args.onto2, combined_path)
+    g1, g2 = Graph().parse(args.onto1), Graph().parse(args.onto2)
     print(f"  onto1: {len(g1)} triples")
     print(f"  onto2: {len(g2)} triples")
 
     print("[generate_inputs] collecting namespaces …")
-    namespaces = _collect_namespaces([g1, g2])
-    prefix_to_ns = _build_prefix_map(namespaces)
+    prefix_to_ns = _build_prefix_map(_collect_namespaces([g1, g2]))
     ns_to_prefix = {ns: pfx for pfx, ns in prefix_to_ns.items()}
-    _write_prefixes(prefix_to_ns, prefixes_path)
-    print(f"  {len(prefix_to_ns)} prefixes → {prefixes_path}")
+    in_boomer = boomer_namespaces(prefix_to_ns)
+    _in_namespaces(g1 + g2, in_boomer).serialize(destination=str(combined_path), format="xml")
+    _write_prefixes({pfx: in_boomer[ns] for pfx, ns in prefix_to_ns.items()}, prefixes_path)
+    changed = {new: ns for ns, new in in_boomer.items() if new != ns}
+    (args.artifacts_dir / "namespaces.json").write_text(json.dumps(changed, indent=2))
+    print(f"  {len(prefix_to_ns)} prefixes → {prefixes_path} ({len(changed)} replaced for Boomer)")
 
     if args.alignment_file is not None:
         if not args.alignment_file.exists():
