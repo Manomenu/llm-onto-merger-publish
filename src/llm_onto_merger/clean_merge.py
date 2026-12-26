@@ -19,6 +19,12 @@ _AXIOMS = frozenset({
     RDF.type, RDFS.subClassOf, RDFS.subPropertyOf, RDFS.domain, RDFS.range, OWL.disjointWith,
     OWL.equivalentClass, OWL.equivalentProperty, OWL.inverseOf, OWL.sameAs,
 })
+# The inside of an OWL class expression.  It belongs to an anonymous node, not to an entity.
+_EXPRESSION_PARTS = frozenset({
+    OWL.onProperty, OWL.onClass, OWL.someValuesFrom, OWL.allValuesFrom, OWL.hasValue, OWL.hasSelf,
+    OWL.cardinality, OWL.minCardinality, OWL.maxCardinality,
+    OWL.qualifiedCardinality, OWL.minQualifiedCardinality, OWL.maxQualifiedCardinality,
+})
 _TAUTOLOGIES_ON_SELF = _AXIOMS - {RDF.type, OWL.inverseOf}
 # One LLM-written text of these per entity is enough.
 _ONE_TEXT = (RDFS.comment, RDFS.label)
@@ -121,6 +127,8 @@ def _meaningless(triple: Triple, source: Graph, known: set, declared: set, class
     s, p, o = triple
     if s == o and p in _TAUTOLOGIES_ON_SELF:
         return "says a thing about itself"
+    if p in _EXPRESSION_PARTS or (p == RDF.type and o == OWL.Restriction):
+        return "part of an expression put on an entity"
     if p in _AXIOMS and isinstance(o, Literal):
         return "text in place of an entity"
     if any(isinstance(x, URIRef) and _PROMPT_SECTION.fullmatch(local_name(str(x))) and x not in known
@@ -132,12 +140,24 @@ def _meaningless(triple: Triple, source: Graph, known: set, declared: set, class
     if any(x == OWL.Thing or (isinstance(x, URIRef) and _is_fake_thing(x) and x not in known)
            for x in (s, o)):
         return "relation to owl:Thing"
-    if p in classes:
+    if p in classes or (is_vocabulary(p) and local_name(str(p))[:1].isupper()):  # owl:Class
         return "class used as a relation"
     if any(isinstance(x, URIRef) and x not in known and x not in declared and not is_vocabulary(x)
            for x in (s, o)):
         return "entity that nothing describes"
     return None
+
+
+def drop_unused_restrictions(graph: Graph) -> None:
+    """Remove anonymous restrictions that no entity refers to: on their own they say nothing."""
+    unused = [n for n in graph.subjects(RDF.type, OWL.Restriction) if isinstance(n, BNode)]
+    while unused:
+        node = unused.pop()
+        if (None, None, node) in graph or not set(graph.predicates(node)) <= _EXPRESSION_PARTS | {RDF.type}:
+            continue
+        inside = [o for o in graph.objects(node) if isinstance(o, BNode)]
+        graph.remove((node, None, None))
+        unused += inside
 
 
 def clean_new_triples(source: Graph, new: list[Triple]) -> tuple[list[Triple], CleaningReport]:

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pydantic import BaseModel, ConfigDict
 from rdflib import OWL, RDF, RDFS, BNode, Graph, Literal, URIRef
 
-from .clean_merge import CleaningReport, clean_new_triples, is_vocabulary, squash
+from .clean_merge import CleaningReport, clean_new_triples, drop_unused_restrictions, is_vocabulary, squash
 from .extract_environments.merge_environment import MERGED_NS, MergeEnvironment
 from .logger import get_logger
 from .ontology import ALIAS_PREDICATE, decode_alias, encode, local_name
@@ -337,6 +337,8 @@ def integrate_environments(
         if s == o and p in (RDFS.subClassOf, OWL.disjointWith, OWL.equivalentClass):
             report.drop("says a thing about itself", (s, p, o))
             result.remove((s, p, o))
+
+    drop_unused_restrictions(result)
 
     pairs = [
         PairOutcome(
