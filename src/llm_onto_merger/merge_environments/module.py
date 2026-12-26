@@ -1,16 +1,15 @@
+import hashlib
 import os
 
 from pydantic import BaseModel
-from rdflib import OWL, Graph, Literal, URIRef
+from rdflib import OWL, Graph, URIRef
 
 from llm_onto_merger.cost_tracker import CostTracker
 from llm_onto_merger.extract_environments.merge_environment import MergeEnvironment
 from llm_onto_merger.logger import get_logger
-from llm_onto_merger.ontology.kg2code import ALIAS_PREDICATE, _encode
 from llm_onto_merger.ontology import (
     DropReport,
     Entity,
-    collapse_alignments,
     entities_to_graph,
     local_name,
 )
@@ -27,6 +26,8 @@ class MergedOntology(BaseModel):
     Merged_Ontology: list[Entity]
     Was_Alignment_Applied: bool
 
+
+_CALL_ATTEMPTS = 3
 
 _MERGED_ONTOLOGY_SCHEMA = MergedOntology.model_json_schema()
 
@@ -114,10 +115,24 @@ def _audit_merge(
         )
 
 
+class SavedAnswer(BaseModel):
+    """One LLM answer, stored so that a run can be repeated without the LLM."""
+
+    request_sha256: str
+    answer: MergedOntology | None  # None: the call failed or its answer did not parse
+
+
 class MergeEnvironmentsModule:
-    def __init__(self, agent, model: str | None = None) -> None:
+    def __init__(
+        self, agent, model: str | None = None, saved_answers: list[SavedAnswer] | None = None
+    ) -> None:
+        """With *saved_answers* no LLM is called: each request takes its stored answer."""
         self._agent = agent
-        self._instruction_len = len(agent.default_options.get("instructions") or "")
+        self._saved = (
+            None if saved_answers is None else {a.request_sha256: a for a in saved_answers}
+        )
+        self.answers: list[SavedAnswer] = []
+        self._instruction_len = len(agent.default_options.get("instructions") or "") if agent else 0
         self.cost_tracker = CostTracker(model)
 
     async def merge(
@@ -138,27 +153,14 @@ class MergeEnvironmentsModule:
             self._instruction_len + len(request),
         )
 
-        # The LLM occasionally returns malformed JSON despite the structured-output
-        # schema (e.g. unterminated strings, truncated responses).  When that happens
-        # agent_framework raises ValueError from response.value access, or pydantic
-        # raises ValidationError on model_validate.  We also defensively catch broader
-        # Exception so a single bad env doesn't crash the whole pipeline.
-        try:
-            response = await self._agent.run(
-                request,
-                options={"response_format": _MERGED_ONTOLOGY_SCHEMA},
-            )
-        except Exception as exc:
-            return self._fallback_merge(merge_environment, idx, exc)
-
-        # Tokens are consumed (and billed) as soon as the call above succeeds,
-        # regardless of whether the response body parses cleanly below.
-        self.cost_tracker.record(idx, response.usage_details)
-
-        try:
-            merged = MergedOntology.model_validate(response.value)
-        except Exception as exc:
-            return self._fallback_merge(merge_environment, idx, exc)
+        sha = hashlib.sha256(request.encode()).hexdigest()
+        if self._saved is not None:
+            merged, failure = self._saved[sha].answer, ValueError("failed in the saved run")
+        else:
+            merged, failure = await self._ask(request, idx)
+        self.answers.append(SavedAnswer(request_sha256=sha, answer=merged))
+        if merged is None:
+            return self._fallback_merge(merge_environment, idx, failure)
 
         log.info("Received %d entities in merged ontology", len(merged.Merged_Ontology))
         if not merged.Was_Alignment_Applied:
@@ -173,42 +175,59 @@ class MergeEnvironmentsModule:
                 seed_label,
             )
         merged_graph, drop_report = entities_to_graph(
-            merged.Merged_Ontology, code_to_uri, merge_environment.expressions()
+            merged.Merged_Ontology, code_to_uri, merge_environment.expressions(),
+            merge_environment.literals(),
         )
         _audit_merge(
             idx, merge_environment, merged_graph,
             n_entities=len(merged.Merged_Ontology),
             drop=drop_report,
             was_applied=merged.Was_Alignment_Applied,
-            raw=response.value,
+            raw=merged,
         )
         return merged_graph, drop_report, merged.Was_Alignment_Applied
+
+    async def _ask(self, request: str, idx: int) -> tuple[MergedOntology | None, Exception | None]:
+        """Ask the LLM.  Returns (answer, None) or (None, what went wrong).
+
+        A failed call (no connection, a cut response) says nothing about the model and
+        is repeated.  An answer that breaks the schema despite structured output is the
+        model's failure and is not.
+        """
+        for attempt in range(1, _CALL_ATTEMPTS + 1):
+            try:
+                response = await self._agent.run(
+                    request,
+                    options={"response_format": _MERGED_ONTOLOGY_SCHEMA},
+                )
+                break
+            except Exception as exc:
+                failure = exc
+                log.warning("env %d: call %d/%d failed: %s", idx, attempt, _CALL_ATTEMPTS, exc)
+        else:
+            return None, failure
+
+        # Tokens are consumed (and billed) as soon as the call above succeeds,
+        # regardless of whether the response body parses cleanly below.
+        self.cost_tracker.record(idx, response.usage_details)
+        try:
+            return MergedOntology.model_validate(response.value), None
+        except Exception as exc:
+            return None, exc
 
     @staticmethod
     def _fallback_merge(
         env: MergeEnvironment, idx: int, exc: Exception
     ) -> tuple[Graph, DropReport, bool]:
-        """Robust fallback when the LLM response can't be parsed.
-
-        Builds a deterministic merge by unioning the env's interior graphs and
-        collapsing each alignment pair (entity2 → entity1 URI substitution;
-        note: NOT the same as the apply_alignments baseline, which keeps both
-        URIs and links them with owl:equivalentClass).  The result always
-        contains valid triples and preserves every input triple; cost is that
-        no cross-onto enhancement or comments are added.
-
-        An alias triple (entity1, merged#alias, 'code;;LocalName(entity2)') is
-        emitted for every collapsed pair so the integration stage rewrites
-        references to entity2 held by OTHER environments (where it was frozen
-        border context) — without it the collapse would split the entity's
-        identity across the final graph.
-        """
+        """Used when the LLM response can't be parsed: the environment is kept as it
+        was and its pair counts as accepted, so integration merges it.  Every input
+        triple survives; no relations or comments are added."""
         seed_label = (
             env.alignments[0].to_string() if env.alignments else "<unknown>"
         )
         log.warning(
             "env %d: LLM response could not be parsed (%s: %s) — "
-            "falling back to apply_alignments-style merge for this env "
+            "falling back to a plain merge of the pair for this env "
             "(seed: %s, %d alignment(s)).",
             idx,
             exc.__class__.__name__,
@@ -216,29 +235,4 @@ class MergeEnvironmentsModule:
             seed_label,
             len(env.alignments),
         )
-        fallback_graph = collapse_alignments(env.onto_1, env.onto_2, env.alignments)
-        alias_pred = URIRef(ALIAS_PREDICATE)
-        for al in env.alignments:
-            e1, e2 = URIRef(al.entity1), URIRef(al.entity2)
-            if e1 == e2:
-                continue
-            coded = _encode(str(e2), env.ns_to_code)
-            if "::" in coded:
-                fallback_graph.add(
-                    (e1, alias_pred, Literal(coded.replace("::", ";;", 1)))
-                )
-            else:
-                log.warning(
-                    "env %d: no namespace code for %s — alias not emitted, "
-                    "external references to it will not be rewritten",
-                    idx, al.entity2,
-                )
-        log.warning(
-            "env %d: fallback produced %d triples (input was %d)",
-            idx,
-            len(fallback_graph),
-            len(env.onto_1) + len(env.onto_2),
-        )
-        # Treat the fallback as "alignments were applied" — apply_alignments
-        # unconditionally collapses every pair.
-        return fallback_graph, DropReport(llm_failed=True), True
+        return env.onto_1 + env.onto_2, DropReport(llm_failed=True), True

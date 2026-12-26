@@ -23,7 +23,7 @@ Each ontology is read by `rdflib` from an OWL/RDF file into a `Graph`. Preproces
   target URI is already taken are skipped.
 
 After this step both graphs (`onto_1`, `onto_2`) contain only semantically named
-entities without redundant labels.
+entities without redundant labels. The final result uses the published URIs and labels again.
 
 ---
 
@@ -89,226 +89,31 @@ passed down through the whole pipeline.
 
 ### 6. Merge-environment extraction (`extract_environments/module.py`)
 
-Extraction runs in **two phases**. Phase 1 (`extract`) creates a skeleton — one
-environment per alignment, with seed nodes in the interior and direct neighbours
-in the border. Phase 2 (`expand_extracted`) iteratively pulls the border into the
-environments' interiors until space or nodes run out.
+An environment is what the LLM sees in one request. Each has, for both ontologies:
 
----
+- **described entities** (the interior) — their whole description, i.e. all triples in
+  which they are the subject, together with the anonymous expressions these use. The LLM
+  may rewrite these.
+- **context** (the border) — descriptions of neighbouring entities, read-only.
 
-#### Phase 1 — `ExtractEnvironmentsModule.extract`
+**Every entity is described by exactly one environment.** All others see it only as
+context, so two requests can never give conflicting descriptions of one entity.
+Everything is processed in sorted order, so the same input always gives the same split.
 
-##### 6a. Working graph copies
+**Phase 1 — `extract`.** One environment per alignment, highest `measure` first. It
+describes the two aligned entities (the seeds). An entity that occurs in several
+alignments is described by the first of them and is context for the others.
 
-```python
-source_1 = Graph()
-source_2 = Graph()
-for triple in onto_1:
-    source_1.add(triple)
-for triple in onto_2:
-    source_2.add(triple)
-```
+**Phase 2 — `expand_extracted`.** In turns, every environment takes one more neighbour
+per ontology into its interior, nearest first, as long as the interior stays within two
+thirds of `--max-env-chars`. A neighbour too large to fit stays context.
 
-Both graphs are copied into working copies. Seed-node triples are **moved**
-(removed from source) during extraction. After all alignments are processed, what
-remains in `source_1`/`source_2` are the **leftovers** — unmatched entities,
-pass-through to the result.
+The remaining room is filled with context when the prompt is written, nearest
+neighbours first; those that do not fit are listed by name only. The whole prompt body
+therefore keeps to `--max-env-chars` (only a seed description that is longer than the
+limit by itself can exceed it).
 
-##### 6b. Alignment pool (`_AlignmentPool`)
-
-```python
-pool = _AlignmentPool(alignments)
-# _sorted — list sorted ascending by measure; pop() from the end = O(1) highest
-```
-
-`pop()` always returns the alignment with the **highest** `measure` (best matches first).
-
-##### 6c. Building an environment (`_build_merge_environment`)
-
-One environment per alignment:
-
-**1. Seed — moving the direct triples**
-
-```python
-seed1 = URIRef(seed_al.entity1)   # onto_1 side
-seed2 = URIRef(seed_al.entity2)   # onto_2 side
-
-triples = move_entity_triples(seed1, source_1, sub1)
-```
-
-`move_entity_triples` moves **all** triples in which the seed is subject **or**
-object — more context than just outgoing edges. After moving, the triples no
-longer exist in `source_1`.
-
-**2. Neighbour classification → border**
-
-```python
-for s, _, o in triples:
-    for neighbor in (s, o):
-        if isinstance(neighbor, URIRef) and neighbor not in seeds and not is_wk(neighbor):
-            border_set.add(neighbor)
-```
-
-Every neighbour (URIRef, non-well-known, not already in seeds) goes to
-`border_set`. No exceptions — even if a neighbour has an alignment in the pool, it
-stays in the border. Its alignment will be picked up as the seed of **its own**
-environment in a later iteration.
-
-| Case | Action |
-|------|--------|
-| Well-known NS (`owl:`, `rdf:`, `xsd:`, ...) | skipped — the LLM knows these vocabularies |
-| Already in seeds | skipped |
-| Any other URIRef | → `border` |
-
-**3. Copying border-node triples**
-
-```python
-for node in border_set1:
-    for triple in source_1.triples((node, None, None)):
-        border1_graph.add(triple)   # COPY, source stays unchanged
-```
-
-Border-node triples are **copied** (not moved) — the same node may appear in the
-border of many environments and provide full context each time. Triples are never
-consumed from source merely by belonging to a border.
-
-> **Note:** triples that directly connect a border node to the seed (e.g.
-> `(border_node, prop, seed1)`) were already moved by `move_entity_triples(seed1, ...)`
-> and **will not appear** in `border1_graph`. This is correct — those relations are
-> visible in `onto_1` on the seed side.
-
-**Phase 1 result:** `(environments: list[MergeEnvironment], onto_1_leftover: Graph, onto_2_leftover: Graph)`
-
-- `environments` — list of environments, each with: `onto_1` (seed1 triples),
-  `onto_2` (seed2 triples), `border1_graph`, `border2_graph`, `alignments: [seed_al]`
-- `onto_1_leftover`, `onto_2_leftover` — source remainders after extraction:
-  entities without any alignment, pass-through to the result unchanged
-
----
-
-#### Phase 2 — `ExtractEnvironmentsModule.expand_extracted`
-
-After phase 1 each environment has a seed in the interior and a border at the
-edge. Phase 2 iteratively pulls border nodes into the interior (`onto_1`,
-`onto_2`), gradually widening the context available to the LLM.
-
-##### Global freeze (`global_frozen`)
-
-```python
-global_frozen: set[URIRef] = {
-    s
-    for env in environments
-    for graph in (env.onto_1, env.onto_2)
-    for s, _, _ in graph
-    if isinstance(s, URIRef)
-}
-```
-
-At the start of phase 2, `global_frozen` contains all seed nodes from all
-environments. A node once added to some environment's interior is frozen globally
-— it cannot enter another environment's interior. It may still appear in other
-environments' `border_graph` as context, but will not be moved from there.
-
-##### Round-robin loop
-
-```python
-active = list(range(len(environments)))
-
-while active:
-    next_active = []
-    for idx in active:
-        env = environments[idx]
-        did_1 = _expand_one(env.border1, ..., env.onto_1, source_1, global_frozen, is_wk)
-        did_2 = _expand_one(env.border2, ..., env.onto_2, source_2, global_frozen, is_wk)
-
-        still_has_border = bool(env.border1) or bool(env.border2)
-        within_limit = env.interior_char_estimate() < config.max_chars
-
-        if still_has_border and within_limit:
-            next_active.append(idx)
-    active = next_active
-    if not any_expanded:
-        break
-```
-
-In each round every active environment gets **one expansion step from onto_1 and
-one from onto_2** (at most 2 nodes per environment per round). Thanks to
-round-robin, nodes are not monopolized by the first environment — every alignment
-gets a chance to grow.
-
-An environment is removed from rotation when:
-- `env.interior_char_estimate() >= max_chars` — the interior exceeded the size
-  limit, or
-- no more nodes in `border1` and `border2` — all were pulled in or frozen.
-
-The loop ends when `active` is empty or an entire round expanded nothing (all
-borders exhausted / frozen).
-
-##### Expansion step — `_expand_one`
-
-```python
-def _expand_one(border, border_queued, border_graph, interior, source, global_frozen, is_wk):
-    while border:
-        node = border.popleft()
-        if node in global_frozen or is_wk(node):
-            continue          # discard — frozen or well-known, permanently
-
-        triples = move_entity_triples(node, source, interior)
-        global_frozen.add(node)
-
-        # Remove the node's outgoing triples from border_graph — it is now in the interior
-        for triple in list(border_graph.triples((node, None, None))):
-            border_graph.remove(triple)
-
-        # Discover new neighbours and add them to the border
-        for s, _, o in triples:
-            for neighbour in (s, o):
-                if (isinstance(neighbour, URIRef)
-                        and neighbour not in global_frozen
-                        and not is_wk(neighbour)
-                        and neighbour not in border_queued):
-                    border.append(neighbour)
-                    border_queued.add(neighbour)
-                    for triple in source.triples((neighbour, None, None)):
-                        border_graph.add(triple)
-        return True
-    return False
-```
-
-**The border grows dynamically.** When a node `N` is expanded, its triples are
-moved from `source` to `interior`. Each neighbour of `N` in those triples (that is
-not frozen or well-known and has not been queued yet) becomes a **new border
-candidate** — it is appended to the deque and its triples are copied into
-`border_graph` as context. So the environment's border grows in waves: in phase 1
-it holds only the seed's direct neighbours (distance 1); after the first expansion
-step, nodes at distance 2 appear; after the next, distance 3, and so on.
-
-The expansion order is BFS from the seed: nodes added in phase 1 (the seed's
-direct neighbours) are at the front of the queue, nodes discovered during
-expansion go to the back. This natural BFS order ensures contextually closer nodes
-enter the interior before more distant ones.
-
-A node already queued (`border_queued`) is never added twice — this prevents
-duplicates in the deque when the same node is a neighbour of several expanded nodes.
-
-##### Border rendering after phase 2
-
-`MergeEnvironment._render_border` automatically skips nodes already present in the interior:
-
-```python
-interior_subjects = {s for s, _, _ in interior if isinstance(s, URIRef)}
-subjects = sorted(
-    {s for s, _, _ in border_graph if isinstance(s, URIRef)} - interior_subjects,
-    key=str,
-)
-```
-
-So a node that moved from the border into `onto_1` appears in the `[Ontology_1]`
-section (with full triples) — and is not duplicated in `[Border_1]`.
-
-**Phase 2 result:** environments are modified in-place; `source_1`/`source_2` are
-further consumed — what remains after both phases is the final leftovers (entities
-without any alignment, not considered as a neighbour of any seed).
+Entities no environment describes are the *leftovers*; they go to the result unchanged.
 
 ---
 
@@ -330,7 +135,8 @@ This makes every triple element fully decodable: `code_to_ns["ah"] + "subClassOf
 written without encoding. An anonymous OWL expression (`owl:Restriction`,
 `owl:unionOf`, ...) is written as a label with its full content,
 `_:e1 [ah:onProperty aa:writtenBy; ah:someValuesFrom aa:Person; ...]`; the LLM keeps
-it by returning the label, and the code restores the original expression. Border
+it by returning the label, and the code restores the original expression. In the same
+way a text returned unchanged gets its original datatype and language tag back. Border
 nodes are encoded too. Alignments are appended as
 a separate section:
 
@@ -361,13 +167,12 @@ to decode the LLM's response.
 Environments are sent to the LLM **in parallel** via `asyncio.gather`, bounded by
 a semaphore (`parallel_llm_request_count`).
 
-The agent receives the KG2Code prompt and an instruction requiring it to:
-- honour the alignments (mandatory merges)
-- preserve relations to all nodes in Border_1 and Border_2
-- remove redundant entities (e.g. two names for the same concept)
-- fix domain inconsistencies (e.g. remove wrong is-a relations)
-- introduce new cross-ontology relations where domain-sensible
-- minimize orphan classes (classes without a superclass)
+The agent receives the KG2Code prompt and is asked to:
+- decide whether the aligned pair is one concept (`Was_Alignment_Applied`) and merge it if so
+- return every described entity; context entities may only be referred to
+- add relations between the ontologies only when they are correct, never to raise a count
+- not write a part as a kind (`part_of` is not `subClassOf`)
+- remove redundant entities and fix wrong is-a relations
 
 The LLM responds in JSON (`MergedOntology.model_json_schema()`):
 ```json
@@ -393,7 +198,8 @@ Triples whose predicate is not a URIRef are skipped.
 
 > **Robustness:** if the LLM call raises (timeout, malformed JSON), the environment
 > falls back to a deterministic merge (`_fallback_merge`) and logs a `WARNING`, so a
-> single bad environment never crashes the run. See [backends.md](backends.md) for
+> single bad environment never crashes the run. A call that fails in transport is first
+> repeated, up to 3 calls in all. See [backends.md](backends.md) for
 > the request timeout that keeps slow reasoning models from always hitting this path.
 
 ---
@@ -414,10 +220,26 @@ When `DEBUG=true`, after merging, HTML visualizations (`pyvis`) are generated:
 
 ---
 
-### 10. Integration (`integrate_environments.py`)
+### 10. Integration (`integrate_environments.py`, `clean_merge.py`)
 
-All merged subgraphs (`merged_environments`) plus `onto_1_leftover` and
-`onto_2_leftover` are combined into one `rdflib.Graph` by a union of triples.
+The answers and the leftovers are combined, and the program makes sure that the result
+says what was decided:
+
+1. **Pairs.** An accepted pair becomes one entity in the whole ontology, also where the
+   answer or another environment used the old name. A rejected pair stays two entities
+   with their source descriptions, even if the answer merged it.
+2. **Nothing disappears silently.** A described entity missing from the answer is put
+   back with its source description.
+3. **Only one environment describes an entity.** Others may only add relations about it.
+4. **New triples are cleaned.** Input triples are never touched. A new triple is dropped
+   when it says a thing about itself, points to `owl:Thing`, uses a text or a prompt
+   section name as an entity, points to something nothing describes, repeats an
+   annotation, writes a part as a kind, closes a cycle, contradicts stated disjointness,
+   or already follows from other relations.
+5. **Names.** Entities get their published URIs and labels back; merged ones record
+   what they came from in `merged#alias`.
+
+What was restored and dropped, with reasons, is in `integration_report.json`.
 
 ---
 
@@ -434,6 +256,10 @@ output directory.
 <output>/
   merged_ontology.owl       — the resulting ontology
   applied_alignments.owl    — baseline: naive union with alignments (for comparison)
+  integration_report.json   — outcome of every pair, restored entities, dropped triples
+  entity_map.json           — merged source entity → its URI in the result
+  answers.jsonl             — LLM answers, for repeating the run with --replay
+  run_info.json             — code version, options and input hashes
   debug_pre_merge.html      — (DEBUG=true) pre-merge visualization
   debug_post_merge.html     — (DEBUG=true) post-merge visualization
   debug_merge_env_N.html    — (DEBUG=true) environment N pre-merge
@@ -458,8 +284,7 @@ main.py
     ├── apply_alignments()                # baseline merge → applied_alignments.owl
     ├── build_namespace_codec()           # shared URI → code codec aa/ab/...
     ├── ExtractEnvironmentsModule.extract()          # phase 1
-    │   └── _build_merge_environment() × N           # 1 env / alignment
-    │       └── → MergeEnvironment (onto_1_sub, onto_2_sub, border, alignments)
+    │   └── _describe() seeds                        # 1 env / alignment
     ├── ExtractEnvironmentsModule.expand_extracted() # phase 2
     │   └── _expand_one() × round-robin              # border → interior, BFS
     ├── MergeEnvironmentsModule.merge() × N  [parallel]
@@ -469,6 +294,6 @@ main.py
     ├── save_pre_merge_debug()            # (DEBUG) HTML visualizations
     ├── save_post_merge_debug()
     ├── save_diff_debug()
-    ├── integrate_environments()          # union of all graphs + leftovers
+    ├── integrate_environments()          # carry out decisions, clean new triples
     └── save_ontology()                   # → merged_ontology.owl
 ```

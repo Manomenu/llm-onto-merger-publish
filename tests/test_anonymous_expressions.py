@@ -80,16 +80,20 @@ def _answer(prompt: str) -> list[Entity]:
     return entities
 
 
-def _merge(tmp_path, edit=lambda entities, ns_to_code: entities, max_chars=15_000):
+def _merge(tmp_path, edit=lambda entities, ns_to_code: entities, max_chars=15_000, accept=False):
     onto_1, onto_2 = (create_ontology(p)[0] for p in _write(tmp_path, FIRST, SECOND))
     envs, left_1, left_2, code_to_ns, ns_to_code = _environments(onto_1, onto_2, max_chars)
     graphs = [
         entities_to_graph(
-            edit(_answer(env.to_string()[0]), ns_to_code), code_to_ns, env.expressions()
+            edit(_answer(env.to_string()[0]), ns_to_code), code_to_ns, env.expressions(),
+            env.literals(),
         )[0]
         for env in envs
     ]
-    return onto_1 + onto_2, integrate_environments(graphs, left_1, left_2, code_to_ns)
+    result = integrate_environments(
+        envs, graphs, [accept] * len(envs), left_1, left_2, code_to_ns, onto_1 + onto_2, {}
+    )
+    return onto_1 + onto_2, result.ontology
 
 
 def _complex_axioms(g: Graph) -> set:
@@ -131,7 +135,7 @@ def test_expression_follows_merged_entity(tmp_path):
                 entity.tuples.append((entity.uri, "zz::alias", f"{b};;Writer"))
         return [e for e in entities if e.uri != f"{b}::Writer"]
 
-    _, merged = _merge(tmp_path, merge_writer)
+    _, merged = _merge(tmp_path, merge_writer, accept=True)
 
     fillers = set(merged.objects(None, OWL.someValuesFrom))
     assert fillers == {URIRef(A + "Author")}

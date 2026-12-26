@@ -110,7 +110,7 @@ class DropReport(BaseModel):
     # schema validation failure, ...) and the merger fell back to a naive
     # apply_alignments-style merge for the env.  Doesn't include suspected_
     # /per-triple drops — those are mid-flight parsing issues handled by
-    # _try_predicate_fallback / _decode_alias_literal etc.
+    # _try_predicate_fallback / decode_alias etc.
     llm_failed: bool = False
 
     @property
@@ -118,7 +118,7 @@ class DropReport(BaseModel):
         return len(self.invalid_entities) + len(self.bad_subject_entities) + len(self.bad_predicate_triples)
 
 
-def _encode(uri: str, ns_to_code: dict[str, str]) -> str:
+def encode(uri: str, ns_to_code: dict[str, str]) -> str:
     """Encode a full URI as 'code::LocalName'. Falls back to the bare URI on miss."""
     ns = namespace_of(uri)
     code = ns_to_code.get(ns)
@@ -162,7 +162,7 @@ def _expression_to_string(node: BNode, graph: Graph, ns_to_code: dict[str, str])
     def render(o) -> str:
         if isinstance(o, BNode):
             return _expression_to_string(o, graph, ns_to_code)
-        return str(o) if isinstance(o, Literal) else _encode(str(o), ns_to_code)
+        return str(o) if isinstance(o, Literal) else encode(str(o), ns_to_code)
 
     if (node, RDF.first, None) in graph:
         return f"({' '.join(render(item) for item in graph.items(node))})"
@@ -179,15 +179,23 @@ def entity_tuples(
     entities_to_graph uses to put the original expression back; *labels* collects
     the ones handed out, so a node keeps one label within an environment.
     """
-    subj_enc = _encode(str(subj), ns_to_code)
-    tuples = []
-    for p, o in graph.predicate_objects(subj):
+    subj_enc = encode(str(subj), ns_to_code)
+
+    def content(o) -> str:
         if isinstance(o, BNode):
-            label = labels.setdefault(o, f"_:e{len(labels) + 1}")
-            o_enc = f"{label} {_expression_to_string(o, graph, ns_to_code)}"
-        else:
-            o_enc = str(o) if isinstance(o, Literal) else _encode(str(o), ns_to_code)
-        tuples.append((subj_enc, _encode(str(p), ns_to_code), o_enc))
+            return _expression_to_string(o, graph, ns_to_code)
+        return str(o) if isinstance(o, Literal) else encode(str(o), ns_to_code)
+
+    # Ordered by content, not by blank-node id, so every run sends the same prompt.
+    rows = sorted(
+        ((encode(str(p), ns_to_code), content(o), o) for p, o in graph.predicate_objects(subj)),
+        key=lambda row: row[:2],
+    )
+    tuples = []
+    for p_enc, o_enc, o in rows:
+        if isinstance(o, BNode):
+            o_enc = f"{labels.setdefault(o, f'_:e{len(labels) + 1}')} {o_enc}"
+        tuples.append((subj_enc, p_enc, o_enc))
     return tuples
 
 
@@ -198,7 +206,7 @@ def entity_to_string(
     tuples = ", ".join(
         f"('{s}', '{p}', '{o}')" for s, p, o in entity_tuples(subj, graph, ns_to_code, labels)
     )
-    return f"Entity('{_encode(str(subj), ns_to_code)}', tuples=[{tuples}])"
+    return f"Entity('{encode(str(subj), ns_to_code)}', tuples=[{tuples}])"
 
 
 def graph_to_string(
@@ -224,7 +232,7 @@ def _is_valid_entity(e: Entity, code_to_ns: dict[str, str]) -> bool:
     return uri.startswith("http")
 
 
-def _decode_alias_literal(s: str, code_to_ns: dict[str, str]) -> URIRef | None:
+def decode_alias(s: str, code_to_ns: dict[str, str]) -> URIRef | None:
     """Decode an alias literal → URIRef with progressive fallbacks.
 
     Tries in order:
@@ -272,37 +280,18 @@ def _decode_alias_literal(s: str, code_to_ns: dict[str, str]) -> URIRef | None:
     return None
 
 
-def build_alias_map(graphs: list[Graph], code_to_ns: dict[str, str]) -> dict[str, str]:
-    """Extract alias triples and return {old_uri: new_uri}.
-
-    Accepts both literal objects ('code;;LocalName' — correct format) and
-    URIRef objects (LLM used '::' instead of ';;' so the object was decoded
-    as a live URI).  Both cases are treated as the old URI.
-    """
-    alias_pred = URIRef(ALIAS_PREDICATE)
-    result: dict[str, str] = {}
-    for graph in graphs:
-        for s, p, o in graph.triples((None, alias_pred, None)):
-            if not isinstance(s, URIRef):
-                continue
-            if isinstance(o, URIRef):
-                result[str(o)] = str(s)
-            elif isinstance(o, Literal):
-                old_uri = _decode_alias_literal(str(o), code_to_ns)
-                if old_uri:
-                    result[str(old_uri)] = str(s)
-    return result
-
-
 def entities_to_graph(
     entities: list[Entity],
     code_to_ns: dict[str, str],
     expressions: dict[str, tuple[BNode, Graph]],
+    literals: dict[tuple[URIRef, str], Literal],
 ) -> tuple[Graph, DropReport]:
     """Reconstruct an rdflib Graph from LLM-returned Entity list.
 
     An object starting with a label from *expressions* ('_:eN' → node and body, see
     MergeEnvironment.expressions) becomes that original anonymous expression.
+    A text that *literals* has for the same predicate becomes that original literal,
+    with its datatype and language, which the prompt does not show.
     Every URI element is decoded via code_to_ns.  Unknown codes fall back to
     Literal; triples whose subject or predicate does not decode as URIRef are
     dropped with a warning.  Returns (graph, drop_report).
@@ -347,7 +336,7 @@ def entities_to_graph(
                 o, body = expressions[label[0]]
             else:
                 body = Graph()
-                o = _decode(o_coded, code_to_ns)
+                o = literals.get((p, o_coded)) or _decode(o_coded, code_to_ns)
             if isinstance(p, URIRef) and predicate_serializable(p):
                 graph.add((subj, p, o))
                 graph += body
