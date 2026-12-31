@@ -139,16 +139,18 @@ class LLMOntologyMerger:
 
         total     = len(merge_environments)
         semaphore = asyncio.Semaphore(args.parallel_llm_request_count)
-        if args.replay:
-            agent = None
-            saved = [
-                SavedAnswer.model_validate_json(line)
-                for line in Path(args.replay).read_text(encoding="utf-8").splitlines()
-            ]
-        else:
-            agent = build_merge_agent(ns_to_code, code_to_ns, args.model, args.run_nonce)
-            saved = None
-        merger = MergeEnvironmentsModule(agent, args.model, saved)
+        answers_path = out_dir / "answers.jsonl"
+        saved_path = Path(args.replay) if args.replay else answers_path if args.resume else None
+        saved_text = saved_path.read_text(encoding="utf-8") if saved_path else ""
+        answers_path.write_text(saved_text, encoding="utf-8")
+        merger = MergeEnvironmentsModule(
+            None if args.replay
+            else build_merge_agent(ns_to_code, code_to_ns, args.model, args.run_nonce),
+            args.model,
+            # not splitlines(): an answer may contain characters that it takes for a new line
+            [SavedAnswer.model_validate_json(line) for line in saved_text.split("\n") if line],
+            answers_path,
+        )
 
         log.info(
             "Merging %d environments | parallel_llm_requests: %d",
@@ -166,10 +168,6 @@ class LLMOntologyMerger:
             await asyncio.gather(
                 *[_merge_single_env(env, i) for i, env in enumerate(merge_environments)]
             )
-        )
-        (out_dir / "answers.jsonl").write_text(
-            "".join(answer.model_dump_json() + "\n" for answer in merger.answers),
-            encoding="utf-8",
         )
         merged_environments = [graph for graph, _, _ in results]
         drop_reports = [report for _, report, _ in results]
