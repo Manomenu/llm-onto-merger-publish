@@ -36,8 +36,6 @@ from rdflib.namespace import OWL
 
 from llm_onto_merger.alignment.alignment import Alignment
 from llm_onto_merger.ontology import collapse_alignments_to_merged_ns
-from llm_onto_merger.ontology.uri import local_name
-from llm_onto_merger.ontology.merge import _MERGED_NS
 
 
 def _extract_equiv_pairs(g: Graph) -> list[tuple[str, str]]:
@@ -56,6 +54,19 @@ def _extract_subclass_triples(g: Graph) -> list[tuple[URIRef, URIRef]]:
     ]
 
 
+def _with_original_namespaces(graph: Graph, originals: dict[str, str]) -> Graph:
+    def original(node):
+        for ns, old in originals.items() if isinstance(node, URIRef) else ():
+            if node.startswith(ns):
+                return URIRef(old + node[len(ns):])
+        return node
+
+    result = Graph()
+    for triple in graph:
+        result.add(tuple(map(original, triple)))
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--onto1", required=True, type=Path)
@@ -65,6 +76,9 @@ def main() -> None:
         required=True,
         type=Path,
         help="Boomer's OWL output already converted to RDF/XML by owltools.",
+    )
+    parser.add_argument(
+        "--namespaces", required=True, type=Path, help="namespaces.json of generate_inputs.py"
     )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -81,8 +95,9 @@ def main() -> None:
     print(f"  onto1: {len(onto1)} triples")
     print(f"  onto2: {len(onto2)} triples")
 
-    boomer_raw = Graph()
-    boomer_raw.parse(str(args.boomer_raw))
+    boomer_raw = _with_original_namespaces(
+        Graph().parse(args.boomer_raw), json.loads(args.namespaces.read_text(encoding="utf-8"))
+    )
     print(f"  boomer_raw: {len(boomer_raw)} triples")
 
     equiv_pairs = _extract_equiv_pairs(boomer_raw)
@@ -95,13 +110,10 @@ def main() -> None:
     result, provenance = collapse_alignments_to_merged_ns(onto1, onto2, alignments)
     print(f"  after collapse_alignments_to_merged_ns: {len(result)} triples")
 
-    # canon maps both e1 and e2 to their merged# URI for subClassOf rewriting
-    canon: dict[URIRef, URIRef] = {}
-    for e1_str, e2_str in equiv_pairs:
-        e1 = URIRef(e1_str)
-        new_uri = URIRef(f"{_MERGED_NS}{local_name(e1)}")
-        canon[e1] = new_uri
-        canon[URIRef(e2_str)] = new_uri
+    canon = {
+        URIRef(source): URIRef(merged) for merged, origin in provenance.items()
+        for key, source in origin.items() if key.endswith("_uri")
+    }
 
     subclass_triples = _extract_subclass_triples(boomer_raw)
     added_sub = 0

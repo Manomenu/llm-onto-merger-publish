@@ -29,35 +29,44 @@ def collapse_alignments_to_merged_ns(
     onto_2: Graph,
     alignments: list[Alignment],
 ) -> tuple[Graph, dict[str, dict[str, str]]]:
-    """Union of both ontologies with each aligned pair collapsed into a merged# URI.
+    """Union of both ontologies with aligned entities collapsed into one merged# URI.
 
-    Non-aligned entities keep their original namespace.
+    Entities linked by several alignments all become the same entity.  Entities without
+    an alignment keep their URI.
 
-    Returns:
-        (graph, provenance) where provenance = {merged_uri: {"1": e1_local, "2": e2_local}}.
-        provenance is compatible with _build_alias_maps Format 2 (arom_provenance).
+    Returns (graph, provenance) where provenance is {merged_uri: {"1": local name of the
+    first entity from onto_1, "1_uri": its URI, "2": ..., "2_uri": ..., and "1_2_uri",
+    "1_3_uri", ... for further ones}}, readable as _build_alias_maps Format 2.
     """
-    result = Graph()
-    for t in onto_1:
-        result.add(t)
-    for t in onto_2:
-        result.add(t)
-    provenance: dict[str, dict[str, str]] = {}
+    groups: dict[str, tuple[list[str], list[str]]] = {}  # entity → its group, by ontology
     for al in alignments:
-        e1 = URIRef(al.entity1)
-        e2 = URIRef(al.entity2)
-        if e1 == e2:
+        if al.entity1 == al.entity2:
             continue
-        new_uri = URIRef(f"{_MERGED_NS}{local_name(e1)}")
-        for src in (e1, e2):
-            for _, p, o in list(result.triples((src, None, None))):
-                result.remove((src, p, o))
-                result.add((new_uri, p, o))
-            for s, p, _ in list(result.triples((None, None, src))):
-                result.remove((s, p, src))
-                result.add((s, p, new_uri))
-        provenance[str(new_uri)] = {
-            "1": local_name(e1), "2": local_name(e2),
-            "1_uri": str(e1), "2_uri": str(e2),
-        }
+        group = groups.setdefault(al.entity1, ([al.entity1], []))
+        other = groups.setdefault(al.entity2, ([], [al.entity2]))
+        if group is not other:
+            for members, more in zip(group, other):
+                members += more
+            for uri in (*other[0], *other[1]):
+                groups[uri] = group
+
+    new_uris: dict[URIRef, URIRef] = {}
+    provenance: dict[str, dict[str, str]] = {}
+    for uri, group in groups.items():
+        if URIRef(uri) in new_uris:
+            continue
+        name = base = f"{_MERGED_NS}{local_name(group[0][0])}"
+        number = 2
+        while name in provenance:
+            name = f"{base}_{number}"
+            number += 1
+        origin = provenance[name] = {}
+        for side, members in zip("12", group):
+            origin[side], origin[f"{side}_uri"] = local_name(members[0]), members[0]
+            origin.update({f"{side}_{i}_uri": uri for i, uri in enumerate(members[1:], 2)})
+        new_uris |= {URIRef(member): URIRef(name) for members in group for member in members}
+
+    result = Graph()
+    for triple in (*onto_1, *onto_2):
+        result.add(tuple(new_uris.get(x, x) for x in triple))
     return result, provenance

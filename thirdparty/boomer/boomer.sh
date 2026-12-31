@@ -123,6 +123,7 @@ if [ -f "$OFN_FILE" ]; then
     --onto1 "$ONT1_ABS" \
     --onto2 "$ONT2_ABS" \
     --boomer-raw "$BOOMER_RAW" \
+    --namespaces "$ARTIFACTS_DIR/namespaces.json" \
     --output "$OUT_DIR_ABS/merged_ontology.owl"
 fi
 if [ -f "$MD_FILE" ]; then

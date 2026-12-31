@@ -36,16 +36,17 @@ from metrics_def import (  # noqa: E402
     _COLUMN_DISPLAY,
     _REGISTRY,
     _SOURCE_BORDER,
+    _build_alias_maps,
     _cat_badges,
     _compute_self_metrics,
     _compute_suspected_counts,
     _fmt,
     _fmt_applied,
-    _load_graph,
-    _renamed,
+    _local,
+    _without_disjointness,
 )
+from new_knowledge import Comparison, KnowledgeMeasures, read_entity_map  # noqa: E402
 
-from llm_onto_merger.ontology import create_ontology  # noqa: E402
 
 # ── Per-scenario computation ───────────────────────────────────────────────────
 
@@ -58,18 +59,41 @@ def _sources(onto1: Graph, onto2: Graph) -> tuple[Graph, set[URIRef], set[URIRef
     return onto1 + onto2, entities1, entities2
 
 
+# Tool output → the file that records which source entity became which merged one.
+_ENTITY_MAPS = {
+    "merged_ontology": "entity_map.json",
+    "applied_alignments": "applied_stats.json",
+    "boomer_ontology": "boomer_stats.json",
+}
+
+
+def _entity_map(
+    name: str, graph: Graph, out_dir: Path, onto1: Graph, onto2: Graph, provenance: dict | None
+) -> dict[str, str]:
+    """Source URI → URI in *graph* for the entities the tool merged."""
+    record = out_dir / _ENTITY_MAPS[name] if name in _ENTITY_MAPS else None
+    if record and record.exists():
+        return read_entity_map(record)
+    # AROM and CoMerger record local names only.
+    _, entities1, entities2 = _sources(onto1, onto2)
+    locals1, locals2 = ({_local(e): e for e in entities} for entities in (entities1, entities2))
+    new_names, _, _ = _build_alias_maps(graph, set(locals1), set(locals2), provenance)
+    merged = {
+        _local(s): s for s in graph.subjects()
+        if isinstance(s, URIRef) and s not in entities1 and s not in entities2
+    }
+    return {
+        str(sources[old]): str(merged[new]) for old, new in new_names.items() if new in merged
+        for sources in (locals1, locals2) if old in sources
+    }
+
+
 def _compute_scenario(
     out_dir: Path,
     onto1: Graph,
     onto2: Graph,
-    onto1_named: Graph,
-    onto2_named: Graph,
 ) -> dict | None:
-    """Metrics of every tool output in *out_dir*.
-
-    onto1_named / onto2_named are the inputs under the label-based names our merger
-    gives them; its output is compared with those, the other tools' with the raw inputs.
-    """
+    """Metrics of every tool output in *out_dir*."""
     merged_path = out_dir / "merged_ontology.owl"
     if not merged_path.exists():
         print(
@@ -88,11 +112,11 @@ def _compute_scenario(
     arom_stats_path = out_dir / "arom_stats.json"
     comerger_stats_path = out_dir / "comerger_stats.json"
 
-    merged = _load_graph(str(merged_path))
-    applied = _load_graph(str(applied_path)) if applied_path.exists() else None
-    boomer = _load_graph(str(boomer_path)) if boomer_path.exists() else None
-    arom = _load_graph(str(arom_path)) if arom_path.exists() else None
-    comerger = _load_graph(str(comerger_path)) if comerger_path.exists() else None
+    merged = Graph().parse(merged_path)
+    applied = Graph().parse(applied_path) if applied_path.exists() else None
+    boomer = Graph().parse(boomer_path) if boomer_path.exists() else None
+    arom = Graph().parse(arom_path) if arom_path.exists() else None
+    comerger = Graph().parse(comerger_path) if comerger_path.exists() else None
     arom_provenance: dict[str, dict[str, str]] | None = None
     if arom is not None and arom_stats_path.exists():
         arom_provenance = json.loads(arom_stats_path.read_text(encoding="utf-8")).get(
@@ -112,8 +136,10 @@ def _compute_scenario(
             boomer_stats_path.read_text(encoding="utf-8")
         ).get("code_provenance")
 
-    union, onto1_entities, onto2_entities = _sources(onto1, onto2)
-    named_sources = _sources(onto1_named, onto2_named)
+    # Disjointness is shown in the knowledge table only; the older measures leave it out.
+    union, onto1_entities, onto2_entities = _sources(
+        _without_disjointness(onto1), _without_disjointness(onto2)
+    )
 
     graphs: dict[str, Graph] = {"union_input": union, "merged_ontology": merged}
     if applied is not None:
@@ -158,13 +184,9 @@ def _compute_scenario(
         )
 
     metrics: dict[str, dict[str, float | None]] = {}
+    knowledge: dict[str, KnowledgeMeasures] = {}
     for name, g in graphs.items():
         print(f"  computing metrics: {name} ({len(g)} triples) …", flush=True)
-        reference, entities1, entities2 = (
-            named_sources
-            if name == "merged_ontology"
-            else (union, onto1_entities, onto2_entities)
-        )
         prov = (
             arom_provenance
             if name == "arom_ontology"
@@ -176,14 +198,18 @@ def _compute_scenario(
         )
         aac = applied_count_by_graph.get(name)
         metrics[name] = _compute_self_metrics(
-            g,
-            entities1,
-            entities2,
-            None if name == "union_input" else reference,
+            _without_disjointness(g),
+            onto1_entities,
+            onto2_entities,
+            None if name == "union_input" else union,
             arom_provenance=prov,
             applied_alignments_count=aac,
         )
         metrics[name]["unsatisfiable_classes"] = None  # HermiT disabled
+        if name != "union_input":
+            given = [(p["uri1"], p["uri2"]) for p in (alignment_stats or {}).get("pairs", [])]
+            entity_map = _entity_map(name, g, out_dir, onto1, onto2, prov)
+            knowledge[name] = Comparison(onto1, onto2, g, given, entity_map).measures()
 
     suspected_counts: dict[str, int] = {}
     if alignment_stats is not None:
@@ -242,6 +268,7 @@ def _compute_scenario(
         "label": out_dir.name,
         "out_dir": out_dir,
         "metrics": metrics,
+        "knowledge": knowledge,
         "suspected_counts": suspected_counts,
         "insights_rows": insights_rows,
         "alignment_stats": alignment_stats,
@@ -510,6 +537,23 @@ def _align_stats_label(stats: dict | None) -> str:
     return f"applied {applied}/{total}"
 
 
+def _render_knowledge_table(scenario: dict) -> str:
+    """What each tool added to the knowledge in its inputs and what it lost."""
+    knowledge = scenario["knowledge"]
+    header = "".join(f"<th>{_COLUMN_DISPLAY.get(name, name)}</th>" for name in knowledge)
+    rows = "\n".join(
+        f"<tr><td>{name.replace('_', ' ')}</td>"
+        + "".join(_fmt(float(getattr(k, name))) for k in knowledge.values()) + "</tr>"
+        for name in KnowledgeMeasures.model_fields
+    )
+    return (
+        "<h4>Knowledge added and lost</h4><p class='sub'>A relation is new only if it holds "
+        "between two concepts and does not follow from the inputs and the merges. "
+        "New does not mean correct; see new_knowledge.py --export.</p>"
+        f"<table><tr><th></th>{header}</tr>{rows}</table>"
+    )
+
+
 def _scenario_metrics_block(s: dict) -> str:
     applied_mark = "✓" if s["has_applied"] else "✗"
     arom_mark = "✓" if s["has_arom"] else "✗"
@@ -541,7 +585,7 @@ def _scenario_metrics_block(s: dict) -> str:
         f"alignment_stats: {align_label}"
         f"</div>"
         f"{timeout_note}"
-        f"{_render_metrics_table(s)}</div>"
+        f"{_render_metrics_table(s)}{_render_knowledge_table(s)}</div>"
     )
 
 
@@ -650,6 +694,14 @@ def _build_csv_rows(scenarios: list[dict]) -> list[list[str]]:
                         str(susp),
                     ]
                 )
+
+    rows.append([])
+    rows.append(["# section: knowledge (added and lost, per scenario, per measure, per graph)"])
+    rows.append(["section", "scenario", "measure", "graph", "value"])
+    for s in scenarios:
+        for graph_name, measures in s["knowledge"].items():
+            for name, value in measures:
+                rows.append(["knowledge", s["label"], name, graph_name, str(value)])
 
     rows.append([])
     rows.append(["# section: insights (per scenario, per env)"])
@@ -1051,20 +1103,14 @@ def main() -> None:
         )
 
     print(f"Loading inputs from {inputs_dir}")
-    onto1 = _load_graph(str(owl_files[0]))
-    onto2 = _load_graph(str(owl_files[1]))
-    onto1_named, onto2_named = (
-        _renamed(onto, create_ontology(path)[1])
-        for onto, path in zip((onto1, onto2), owl_files)
-    )
+    onto1 = Graph().parse(owl_files[0])
+    onto2 = Graph().parse(owl_files[1])
 
     scenarios: list[dict] = []
     for path_str in args.paths:
         path = Path(path_str)
         print(f"\nProcessing scenario: {path}")
-        scenario = _compute_scenario(
-            path, onto1, onto2, onto1_named, onto2_named
-        )
+        scenario = _compute_scenario(path, onto1, onto2)
         if scenario is not None:
             scenarios.append(scenario)
 
