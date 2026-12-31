@@ -20,8 +20,16 @@ of artifacts (verified on a real gpt-oss-20b run):
 ### Statistics (JSON, for programmatic analysis)
 | File | Contents |
 |------|----------|
-| `alignment_stats.json` | Number of alignments, how many were applied/rejected, `per_env`, `rejected_alignments`. |
+| `alignment_stats.json` | Number of alignments, how many are merged in the result, `per_env` with the LLM's own decision, `rejected_alignments`. |
+| `integration_report.json` | Outcome of every pair, entities put back because the answer left them out, new triples dropped and why. |
+| `entity_map.json` | Source URI → URI in the result, for merged entities. |
 | `cost_stats.json` | LLM cost and call count. **Note:** applies only to the OpenRouter backend; for local vLLM/Ollama `call_count`/`cost` = 0 (no billing), which does **not** mean the LLM did not run. |
+
+### Repeating a run
+| File | Contents |
+|------|----------|
+| `run_info.json` | Code version, options and hashes of the inputs. |
+| `answers.jsonl` | The LLM's answer for every environment. `--replay answers.jsonl` integrates them again without calling the LLM. An answer is used only if its prompt is still the same. |
 
 ### Insights
 | File | Contents |

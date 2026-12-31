@@ -1,7 +1,7 @@
 import re
 from pathlib import Path
 
-from rdflib import RDFS, BNode, Graph, Literal, URIRef
+from rdflib import RDFS, Graph, Literal, URIRef
 from rdflib.namespace import split_uri
 
 from ..logger import get_logger
@@ -66,7 +66,8 @@ def _relabel_entities(g: Graph) -> dict[str, str]:
         s for s in g.subjects() if isinstance(s, URIRef)
     )
 
-    for s, _, label_o in g.triples((None, RDFS.label, None)):
+    # Sorted: with several labels or a contested name the first one wins.
+    for s, _, label_o in sorted(g.triples((None, RDFS.label, None))):
         if not isinstance(s, URIRef) or s in renames:
             continue
         label_str = str(label_o).strip()
@@ -146,49 +147,10 @@ def save_ontology(graph: Graph, out_dir: Path, name: str = "merged_ontology") ->
     return out
 
 
-def get_entity(graph: Graph, entity_id: URIRef) -> URIRef | None:
-    """Return entity_id if it exists in the graph, else None."""
-    if (entity_id, None, None) in graph or (None, None, entity_id) in graph:
-        return entity_id
-    return None
-
-
-def get_neighbors(graph: Graph, entity_id: URIRef) -> list[URIRef]:
-    """Return all URIRef nodes directly connected to entity_id (in or out)."""
-    neighbors: set[URIRef] = set()
-    for _, _, obj in graph.triples((entity_id, None, None)):
-        if isinstance(obj, URIRef):
-            neighbors.add(obj)
-    for subj, _, _ in graph.triples((None, None, entity_id)):
-        if isinstance(subj, URIRef):
-            neighbors.add(subj)
-    return list(neighbors)
-
-
-def move_entity_triples(entity: URIRef, source: Graph, target: Graph) -> list[tuple]:
-    """Move all triples where entity is subject or object from source to target.
-
-    Anonymous expressions (owl:Restriction, owl:unionOf, ...) stay whole: the ones
-    the entity points to move with it, and a triple inside somebody else's
-    expression stays with that expression.  Returns the entity's own triples,
-    without the bodies of its expressions.
-    """
-    triples = list(source.triples((entity, None, None))) + [
-        t for t in source.triples((None, None, entity)) if not isinstance(t[0], BNode)
-    ]
-    for triple in [*triples, *source.cbd(entity)]:
+def move_description(entity: URIRef, source: Graph, target: Graph) -> None:
+    """Move everything *entity* says about itself (its outgoing triples with whole
+    anonymous expressions) from source to target.  Triples that point to it stay:
+    they belong to the entities they describe."""
+    for triple in source.cbd(entity):
         target.add(triple)
         source.remove(triple)
-    return triples
-
-
-def get_border(entity_ids: list[URIRef], graph: Graph) -> list[URIRef]:
-    """Return nodes in graph that are not in entity_ids but are directly
-    connected to at least one node that is."""
-    entity_set = set(entity_ids)
-    border: set[URIRef] = set()
-    for eid in entity_ids:
-        for neighbor in get_neighbors(graph, eid):
-            if neighbor not in entity_set:
-                border.add(neighbor)
-    return list(border)

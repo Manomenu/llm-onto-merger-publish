@@ -85,6 +85,7 @@ def _build_instructions(ns_to_code: dict[str, str], code_to_ns: dict[str, str]) 
         Structural coherence
         - no logical inconsistencies should be created in Merged_Ontology. For example, a class cannot be a subclass of two disjoint classes.
         - Every named class in Merged_Ontology MUST have at least one explicit `{rdfs}::subClassOf` parent. There must be no orphan classes.
+        - `{rdfs}::subClassOf` means "every A is a B". A part is not a kind of its whole: a lung lobe is part of a lung, not a lung. Use a part-of relation for parts, never `{rdfs}::subClassOf`.
         - get rid of is-a cycles if they exist, because it would mean, that none of such classes can have instances.
 
         Domain coherence
@@ -150,8 +151,8 @@ def _build_instructions(ns_to_code: dict[str, str], code_to_ns: dict[str, str]) 
         Besides good ontology qualities merged ontology should also meet other mandatory
         requirements related to Border_1 and Border_2:
         - Merged_Ontology should contain a relation to/from every entity from Border_1 and Border_2.
-        - You can modify relations, create more of them, but need to keep border entites in a relation.
-        - Border entity names should be preserved in Merged_Ontology, do not change their URIs also.
+        - Use the URIs of border entities unchanged, and do not add comments, labels or aliases to them.
+        - Return every entity of [Ontology_1] and [Ontology_2] in Merged_Ontology (or the entity that replaces it, with its alias).
         """
 
 

@@ -31,9 +31,7 @@ def collapse_alignments_to_merged_ns(
 ) -> tuple[Graph, dict[str, dict[str, str]]]:
     """Union of both ontologies with each aligned pair collapsed into a merged# URI.
 
-    Unlike collapse_alignments (which keeps entity1 URI), creates a new entity in the
-    http://merged# namespace for each aligned pair.  Non-aligned entities keep their
-    original namespace.
+    Non-aligned entities keep their original namespace.
 
     Returns:
         (graph, provenance) where provenance = {merged_uri: {"1": e1_local, "2": e2_local}}.
@@ -63,28 +61,3 @@ def collapse_alignments_to_merged_ns(
             "1_uri": str(e1), "2_uri": str(e2),
         }
     return result, provenance
-
-
-def collapse_alignments(onto_1: Graph, onto_2: Graph, alignments: list[Alignment]) -> Graph:
-    """Union of both ontologies with each aligned entity2 URI replaced by entity1.
-
-    Used as a deterministic fallback when the LLM response cannot be parsed —
-    guarantees a valid graph at the cost of losing onto2 namespace identity.
-    """
-    result = Graph()
-    for t in onto_1:
-        result.add(t)
-    for t in onto_2:
-        result.add(t)
-    for al in alignments:
-        e1 = URIRef(al.entity1)
-        e2 = URIRef(al.entity2)
-        if e1 == e2:
-            continue
-        for _, p, o in list(result.triples((e2, None, None))):
-            result.remove((e2, p, o))
-            result.add((e1, p, o))
-        for s, p, _ in list(result.triples((None, None, e2))):
-            result.remove((s, p, e2))
-            result.add((s, p, e1))
-    return result

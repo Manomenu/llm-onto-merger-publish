@@ -145,8 +145,8 @@ def _draw_diff_edges(
 
 
 def _add_env(net: Network, env: MergeEnvironment, seen: set[str]) -> None:
-    border1 = {str(u) for u in env.border1}
-    border2 = {str(u) for u in env.border2}
+    border1 = {str(u) for u in env.border1_graph.subjects()}
+    border2 = {str(u) for u in env.border2_graph.subjects()}
     aligned = {a.entity1 for a in env.alignments} | {a.entity2 for a in env.alignments}
 
     def _nodes(onto: Graph, base: str, border_col: str) -> None:
@@ -259,8 +259,8 @@ def save_post_merge_debug(
     global_border: set[str] = set()
     if merge_environments:
         for env in merge_environments:
-            global_border.update(str(u) for u in env.border1)
-            global_border.update(str(u) for u in env.border2)
+            global_border.update(str(u) for u in env.border1_graph.subjects())
+            global_border.update(str(u) for u in env.border2_graph.subjects())
 
     def _add_nodes_with_border(
         net: Network, graph: Graph, color: str, seen: set[str]

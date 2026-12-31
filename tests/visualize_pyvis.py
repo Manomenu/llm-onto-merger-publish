@@ -144,8 +144,8 @@ def visualize_merge_environment(
     """Render *env* to an interactive HTML file and return the output path."""
     net = _make_net()
 
-    border1_uris = {str(u) for u in env.border1}
-    border2_uris = {str(u) for u in env.border2}
+    border1_uris = {str(u) for u in env.border1_graph.subjects()}
+    border2_uris = {str(u) for u in env.border2_graph.subjects()}
     aligned_uris = {a.entity1 for a in env.alignments} | {
         a.entity2 for a in env.alignments
     }
