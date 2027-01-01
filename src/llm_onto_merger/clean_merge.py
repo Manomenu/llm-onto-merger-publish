@@ -169,6 +169,16 @@ def clean_new_triples(source: Graph, new: list[Triple]) -> tuple[list[Triple], C
     triples stays, so it must be the same in every run.
     """
     report = CleaningReport()
+    bodies: dict[BNode, dict] = defaultdict(dict)  # new restrictions, see entities_to_graph
+    for s, p, o in new:
+        if isinstance(s, BNode):
+            bodies[s][p] = o
+    new = [triple for triple in new if not isinstance(triple[0], BNode)]
+    relations = {  # (class, property, filler) of restrictions already there
+        (s, source.value(node, OWL.onProperty), filler)
+        for s, node in source.subject_objects(RDFS.subClassOf) if isinstance(node, BNode)
+        for filler in source.objects(node, OWL.someValuesFrom)
+    }
     known = {x for triple in source for x in triple if isinstance(x, URIRef)}
     declared = {s for s, p, _ in new if p in (RDF.type, RDFS.subClassOf, RDFS.subPropertyOf)}
     properties = set(source.predicates()) | {
@@ -182,7 +192,22 @@ def clean_new_triples(source: Graph, new: list[Triple]) -> tuple[list[Triple], C
     annotated = {(s, p) for s, p, o in source if isinstance(o, Literal) or p in _ONE_TEXT}
     for triple in new:
         s, p, o = triple
-        if reason := _meaningless(triple, source, known, declared, classes):
+        if o in bodies:
+            relation = s, bodies[o][OWL.onProperty], bodies[o][OWL.someValuesFrom]
+            if p != RDFS.subClassOf:
+                reason = "new restriction not used as a superclass"
+            elif relation in relations:
+                reason = "follows from other relations"
+            elif s == relation[2]:
+                reason = "says a thing about itself"
+            else:
+                reason = _meaningless(relation, source, known, declared, classes)
+            if reason:
+                report.drop(reason, relation)
+            else:
+                relations.add(relation)
+                kept += [triple, *((o, *row) for row in bodies[o].items())]
+        elif reason := _meaningless(triple, source, known, declared, classes):
             report.drop(reason, triple)
         elif (isinstance(o, Literal) or p in _ONE_TEXT) and (s, p) in annotated:
             report.drop("entity already has this annotation", triple)

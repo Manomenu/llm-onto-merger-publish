@@ -222,6 +222,25 @@ def graph_to_string(
     return "\n".join(entity_to_string(s, graph, ns_to_code, labels) for s in subjects)
 
 
+def _new_restriction(parts: list[tuple[str, str]], code_to_ns: dict[str, str]) -> Graph | None:
+    """Body of a 'some' restriction (onProperty P, someValuesFrom C) that the LLM wrote,
+    or None when *parts* (predicate, object) say anything else."""
+    decoded = {(_decode(p.strip(), code_to_ns), _decode(o.strip(), code_to_ns)) for p, o in parts}
+    decoded.discard((RDF.type, OWL.Restriction))
+    values = dict(decoded)
+    if (
+        len(decoded) != 2
+        or set(values) != {OWL.onProperty, OWL.someValuesFrom}
+        or not all(isinstance(o, URIRef) for o in values.values())
+    ):
+        return None
+    node, body = BNode(), Graph()
+    body.add((node, RDF.type, OWL.Restriction))
+    for p, o in values.items():
+        body.add((node, p, o))
+    return body
+
+
 def _is_valid_entity(e: Entity, code_to_ns: dict[str, str]) -> bool:
     uri = e.uri.strip()
     if not uri:
@@ -289,14 +308,20 @@ def entities_to_graph(
     """Reconstruct an rdflib Graph from LLM-returned Entity list.
 
     An object starting with a label from *expressions* ('_:eN' → node and body, see
-    MergeEnvironment.expressions) becomes that original anonymous expression.
+    MergeEnvironment.expressions) becomes that original anonymous expression.  Any other
+    label is a new expression: a 'some' restriction is read from the text after the label
+    or from the entity of that name, everything else is dropped.
     A text that *literals* has for the same predicate becomes that original literal,
     with its datatype and language, which the prompt does not show.
     Every URI element is decoded via code_to_ns.  Unknown codes fall back to
     Literal; triples whose subject or predicate does not decode as URIRef are
     dropped with a warning.  Returns (graph, drop_report).
     """
-    invalid = [e.uri for e in entities if not _is_valid_entity(e, code_to_ns)]
+    described = {e.uri.strip(): e for e in entities if _LABEL_RE.fullmatch(e.uri.strip())}
+    invalid = [
+        e.uri for e in entities
+        if e.uri.strip() not in described and not _is_valid_entity(e, code_to_ns)
+    ]
     if invalid:
         log.warning(
             "Dropped %d invalid/placeholder entities from LLM response",
@@ -327,13 +352,23 @@ def entities_to_graph(
                     p = fallback
             label = _LABEL_RE.match(o_coded)
             if label:
-                if label[0] not in expressions:
-                    log.warning(
-                        "Triple dropped: unknown expression label in '%s' (subject was '%s')",
-                        o_coded, entity.uri,
-                    )
-                    continue
-                o, body = expressions[label[0]]
+                if label[0] in expressions:
+                    o, body = expressions[label[0]]
+                else:
+                    text = o_coded[label.end():].strip()
+                    if text:
+                        parts = [tuple(part.split(None, 1)) for part in text.strip("[]").split(";")]
+                    else:
+                        entity_of_label = described.get(label[0])
+                        parts = [t[1:] for t in entity_of_label.tuples] if entity_of_label else []
+                    body = _new_restriction([x for x in parts if len(x) == 2], code_to_ns)
+                    if body is None:
+                        log.warning(
+                            "Triple dropped: new expression not understood in '%s' (subject was '%s')",
+                            o_coded, entity.uri,
+                        )
+                        continue
+                    o = body.value(None, RDF.type, OWL.Restriction)
             else:
                 body = Graph()
                 o = literals.get((p, o_coded)) or _decode(o_coded, code_to_ns)
