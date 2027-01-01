@@ -12,7 +12,8 @@ entities to merged ones comes from the tool's own record (entity_map.json or
 code_provenance) and from equivalences stated in the output.
 
     uv run python tests/new_knowledge.py --onto1 a.owl --onto2 b.owl \\
-        --alignment aml.rdf --merged out/merged_ontology.owl [--export new.csv]
+        --alignment aml.rdf --merged out/merged_ontology.owl [--export new.csv] \\
+        [--reference reference.rdf]
 """
 
 import argparse
@@ -60,6 +61,20 @@ class Relation(BaseModel):
     scope: str  # cross | intra | with a new concept
 
 
+class PairDecisions(BaseModel):
+    """Which entities of the two inputs became one, compared with a reference alignment.
+
+    Every joined pair counts, also one the tool was not given.  Recall is over the whole
+    reference, so it also misses what the matcher did not find."""
+
+    merged: int
+    correct: int
+    reference: int
+    precision: float
+    recall: float
+    f_measure: float
+
+
 class KnowledgeMeasures(BaseModel):
     pairs_given: int
     pairs_merged: int
@@ -79,6 +94,7 @@ class KnowledgeMeasures(BaseModel):
     disjointness_output: int
     # Distinct readable names per class: rdfs:label if present, else the local name.
     name_uniqueness: float
+    pair_decisions: PairDecisions | None = None  # with a reference alignment
 
 
 class _Groups:
@@ -176,6 +192,9 @@ class Comparison:
         for node in set(self._all.subjects()):
             if isinstance(node, URIRef):
                 self._members[self.one(node)].add(node)
+        self._entities = [
+            {s for s in onto.subjects(RDF.type) if isinstance(s, URIRef)} for onto in (onto_1, onto_2)
+        ]
         self._sides = defaultdict(set)
         for side, onto in ((1, onto_1), (2, onto_2)):
             for concept in _concepts(onto):
@@ -265,6 +284,21 @@ class Comparison:
             if origin == "stated in the inputs" or t[2] not in _above(self._up_before, t[0])
         ]
 
+    def pair_decisions(self, reference: list[tuple[str, str]]) -> PairDecisions:
+        first, second = self._entities
+        merged = {
+            frozenset((a, b)) for members in self._members.values()
+            for a in members & first for b in members & second if a != b
+        }
+        wanted = {frozenset(map(URIRef, pair)) for pair in reference}
+        correct = len(merged & wanted)
+        return PairDecisions(
+            merged=len(merged), correct=correct, reference=len(wanted),
+            precision=round(correct / max(len(merged), 1), 4),
+            recall=round(correct / max(len(wanted), 1), 4),
+            f_measure=round(2 * correct / max(len(merged) + len(wanted), 1), 4),
+        )
+
     def _split(self, graph: Graph) -> tuple[set, set]:
         """(statements, descriptions) without anonymous expressions."""
         statements, descriptions = set(), set()
@@ -277,7 +311,7 @@ class Comparison:
     def _disjoint(self, graph: Graph) -> int:
         return len({frozenset(map(self.one, pair)) for pair in graph.subject_objects(OWL.disjointWith)})
 
-    def measures(self) -> KnowledgeMeasures:
+    def measures(self, reference: list[tuple[str, str]] | None = None) -> KnowledgeMeasures:
         relations = self.new_relations()
         up_after = _parents(self.after)
         is_a = {(s, o) for s, p, o in self.before
@@ -302,7 +336,12 @@ class Comparison:
             disjointness_input=self._disjoint(self.source),
             disjointness_output=self._disjoint(self.merged),
             name_uniqueness=round(len(set(names)) / len(names), 4) if names else 1.0,
+            pair_decisions=self.pair_decisions(reference) if reference else None,
         )
+
+
+def read_pairs(path: Path) -> list[tuple[str, str]]:
+    return [(a.entity1, a.entity2) for a in parse_oaei_alignment(path)]
 
 
 def read_entity_map(path: Path) -> dict[str, str]:
@@ -341,6 +380,10 @@ def main() -> None:
         "--entity-map", type=Path,
         help="default: entity_map.json next to --merged, if it exists",
     )
+    parser.add_argument(
+        "--reference", type=Path,
+        help="correct pairs, in the format of --alignment: adds precision, recall and F",
+    )
     parser.add_argument("--export", type=Path, help="write the new relations to this CSV file")
     parser.add_argument(
         "--controls", type=int, default=0, metavar="N",
@@ -351,10 +394,11 @@ def main() -> None:
     entity_map = args.entity_map or args.merged.with_name("entity_map.json")
     comparison = Comparison(
         Graph().parse(args.onto1), Graph().parse(args.onto2), Graph().parse(args.merged),
-        [(a.entity1, a.entity2) for a in parse_oaei_alignment(args.alignment)],
+        read_pairs(args.alignment),
         read_entity_map(entity_map) if args.entity_map or entity_map.exists() else {},
     )
-    print(comparison.measures().model_dump_json(indent=2))
+    reference = read_pairs(args.reference) if args.reference else None
+    print(comparison.measures(reference).model_dump_json(indent=2))
     if args.export:
         write_relations(comparison.new_relations() + comparison.controls(args.controls), args.export)
 

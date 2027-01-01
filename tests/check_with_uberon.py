@@ -6,9 +6,9 @@ mouse (MA) and human (NCIT) terms of the OAEI Anatomy track.  Uberon not stating
 relation does not make it wrong, so the shares are only meaningful next to the
 controls: relations the inputs state (what a correct one scores) and random pairs.
 
-    curl -L -o basic.obo http://purl.obolibrary.org/obo/uberon/basic.obo
+    curl -L -o uberon.obo http://purl.obolibrary.org/obo/uberon/releases/2026-11-05/uberon.obo
     uv run python tests/new_knowledge.py ... --export relations.csv --controls 500
-    uv run python tests/check_with_uberon.py --relations relations.csv --uberon basic.obo
+    uv run python tests/check_with_uberon.py --relations relations.csv --uberon uberon.obo
 """
 
 import argparse
@@ -84,7 +84,7 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--relations", required=True, type=Path)
-    parser.add_argument("--uberon", required=True, type=Path, help="basic.obo")
+    parser.add_argument("--uberon", required=True, type=Path, help="uberon.obo")
     args = parser.parse_args()
 
     uberon = Uberon(args.uberon)
