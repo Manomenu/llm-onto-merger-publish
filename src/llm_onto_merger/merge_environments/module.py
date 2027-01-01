@@ -1,8 +1,10 @@
 import asyncio
 import hashlib
 import os
+import random
 from pathlib import Path
 
+from openai import APIStatusError
 from pydantic import BaseModel
 from rdflib import OWL, Graph, URIRef
 
@@ -29,9 +31,10 @@ class MergedOntology(BaseModel):
     Was_Alignment_Applied: bool
 
 
-# Seconds to wait before each repeated call.  A provider that refuses because too many
-# calls are in flight, or that is briefly down, needs minutes rather than seconds.
-_RETRY_WAITS = (5, 20, 60, 180, 300)
+# Seconds to wait before each repeated call when the provider does not say how long.
+# Doubling is what OpenRouter's documentation asks for; where it ends, after about 10
+# minutes, is our choice: it changes when a dead run stops, never a result.
+_RETRY_WAITS = (10, 20, 40, 80, 160, 320)
 
 _MERGED_ONTOLOGY_SCHEMA = MergedOntology.model_json_schema()
 
@@ -126,6 +129,23 @@ class SavedAnswer(BaseModel):
     answer: MergedOntology | None  # None: the answer did not parse
 
 
+def _retry_wait(exc: Exception | None, default: int) -> float | None:
+    """Seconds to wait before repeating the call that raised *exc*; None: do not repeat.
+
+    A spent or refused key does not recover by waiting.  OpenRouter marks the 402 that
+    does, too many calls in flight, with a Retry-After header.
+    """
+    while exc is not None and not isinstance(exc, APIStatusError):
+        exc = exc.__cause__ or exc.__context__
+    try:
+        asked = float(exc.response.headers["Retry-After"]) if exc else 0.0
+    except (KeyError, ValueError):
+        asked = 0.0
+    if exc is not None and exc.status_code in (401, 402, 403) and not asked:
+        return None
+    return max(asked, default) * random.uniform(1, 1.25)  # not all calls at one moment
+
+
 class UnansweredRequestError(RuntimeError):
     """A call kept failing.  Merging the pair without the LLM would look like its decision."""
 
@@ -216,7 +236,7 @@ class MergeEnvironmentsModule:
         model: it is repeated, and when it keeps failing the run stops.  An answer that
         breaks the schema despite structured output is the model's failure and is kept.
         """
-        for wait in (*_RETRY_WAITS, None):
+        for call, default_wait in enumerate((*_RETRY_WAITS, None), start=1):
             try:
                 response = await self._agent.run(
                     request,
@@ -224,13 +244,14 @@ class MergeEnvironmentsModule:
                 )
                 break
             except Exception as exc:
+                wait = None if default_wait is None else _retry_wait(exc, default_wait)
                 if wait is None:
                     raise UnansweredRequestError(
-                        f"environment {idx}: the LLM did not answer in "
-                        f"{len(_RETRY_WAITS) + 1} calls, last error: {exc}. The answers "
+                        f"environment {idx}: the LLM did not answer "
+                        f"(calls: {call}), last error: {exc}. The answers "
                         "received so far are saved; repeat the command with --resume."
                     ) from exc
-                log.warning("env %d: call failed, next in %d s: %s", idx, wait, exc)
+                log.warning("env %d: call failed, next in %.0f s: %s", idx, wait, exc)
                 await asyncio.sleep(wait)
 
         # Tokens are consumed (and billed) as soon as the call above succeeds,

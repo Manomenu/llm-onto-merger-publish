@@ -6,7 +6,9 @@ Run: uv run pytest tests/test_failed_calls.py
 import asyncio
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from openai import APIStatusError
 from test_anonymous_expressions import _write
 from test_merge_decisions import FIRST, PREFIXES, SECOND, A, B
 
@@ -25,14 +27,20 @@ class StandInLLM:
 
     default_options: dict = {}
 
-    def __init__(self, refused=(), answer=ANSWER):
+    def __init__(self, refused=(), answer=ANSWER, error=None):
         self.calls, self.refused, self.answer = 0, refused, answer
+        self.error = error or ConnectionError("no connection")
 
     async def run(self, request, options):
         self.calls += 1
         if self.calls in self.refused:
-            raise ConnectionError("402 in_flight_budget_exhausted")
+            raise RuntimeError("the client wraps the error") from self.error
         return SimpleNamespace(value=self.answer, usage_details=None)
+
+
+def refusal(status, **headers):
+    response = httpx.Response(status, headers=headers, request=httpx.Request("POST", "http://llm"))
+    return APIStatusError("refused", response=response, body=None)
 
 
 class TwoPairs:
@@ -51,6 +59,7 @@ def run(tmp_path, monkeypatch):
         waits.append(seconds)
 
     monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    monkeypatch.setattr(module.random, "uniform", lambda low, high: low)
     base, candidate = _write(tmp_path, PREFIXES + FIRST, PREFIXES + SECOND)
     out = tmp_path / "out"
 
@@ -71,6 +80,19 @@ def test_refused_call_is_repeated_after_a_growing_wait(run):
     run(llm)
     assert (llm.calls, run.waits) == (4, list(module._RETRY_WAITS[:2]))
     assert (run.out / "merged_ontology.owl").is_file()
+
+
+def test_the_wait_the_provider_asks_for_is_kept(run):
+    run(StandInLLM(refused=(1,), error=refusal(402, **{"Retry-After": "45"})))
+    assert run.waits == [45]
+
+
+@pytest.mark.parametrize("status", [401, 402, 403])
+def test_spent_or_refused_key_stops_the_run_at_once(run, status):
+    llm = StandInLLM(refused=range(1, 100), error=refusal(status))
+    with pytest.raises(module.UnansweredRequestError):
+        run(llm)
+    assert run.waits == []
 
 
 def test_run_stops_when_the_llm_stays_silent_and_resume_asks_only_for_the_rest(run):

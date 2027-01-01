@@ -198,8 +198,9 @@ Triples whose predicate is not a URIRef are skipped.
 
 > **Robustness:** an answer that does not parse makes its environment fall back to a
 > deterministic merge (`_fallback_merge`) and logs a `WARNING`. A call that fails (a
-> timeout, a refusal by the provider) is repeated 5 times over about 10 minutes. If it
-> still fails, the run stops: merging the pair without the LLM would look like the LLM's
+> timeout, a refusal by the provider) is repeated after the time the provider asks for,
+> or after growing waits of about 10 minutes in all. If it still fails, or if the key is
+> refused or spent, the run stops: merging the pair without the LLM would look like the LLM's
 > decision. The answers received so far stay in `answers.jsonl`; the same command with
 > `--resume` asks only for the missing ones. See [backends.md](backends.md) for the
 > request timeout.
