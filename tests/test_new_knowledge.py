@@ -12,6 +12,7 @@ sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "thirdparty/boomer")]
 from check_with_uberon import Uberon  # noqa: E402
 from generate_inputs import _build_prefix_map, _in_namespaces, boomer_namespaces  # noqa: E402
 from new_knowledge import Comparison  # noqa: E402
+from repeatability import failed_calls, summarise  # noqa: E402
 
 from llm_onto_merger.alignment.alignment import Alignment  # noqa: E402
 from llm_onto_merger.ontology import collapse_alignments_to_merged_ns  # noqa: E402
@@ -143,3 +144,59 @@ def test_nested_namespaces_reach_boomer_and_come_back():
     assert _with_original_namespaces(
         _in_namespaces(nested, replaced), json.loads(json.dumps(back))
     ).isomorphic(nested)
+
+
+def test_every_joined_pair_is_compared_with_the_reference():
+    own = {**ENTITY_MAP, A + "Organ": M + "Organ", B + "Tissue": M + "Organ"}
+    merged = _graph(MERGED.replace("a:Organ", "m:Organ").replace("b:Tissue", "m:Organ"))
+    comparison = Comparison(_graph(FIRST), _graph(SECOND), merged, [(A + "Lung", B + "Lung")], own)
+
+    # The reference may list a pair in the other order.
+    reference = [(B + "Lung", A + "Lung"), (A + "Heart", B + "LeftLung")]
+    found = comparison.measures(reference).pair_decisions
+    assert (found.merged, found.correct, found.reference) == (2, 1, 2)
+    assert (found.precision, found.recall, found.f_measure) == (0.5, 0.5, 0.5)
+    assert comparison.measures().pair_decisions is None
+
+
+# ── Repeated runs ─────────────────────────────────────────────────────────────
+
+
+def test_a_relation_comes_back_also_when_it_only_follows():
+    direct = _compare("a:Heart rdfs:subClassOf b:Tissue .")
+    indirect = _compare("a:Heart rdfs:subClassOf b:LeftLung .")
+    apart = _compare("a:Heart rdfs:subClassOf m:Muscle . m:Muscle a owl:Class .", entity_map={})
+    runs = [direct, indirect, apart]
+
+    _, relations = summarise(runs, [])
+    assert {(r.subject, r.object) for r in relations} >= {
+        (A + "Heart", B + "Tissue"), (A + "Heart", B + "LeftLung")
+    }
+    tissue = next(r for r in relations if (r.subject, r.object) == (A + "Heart", B + "Tissue"))
+    summary, _ = summarise(runs, [{**tissue.model_dump(), "verdict": "correct"}])
+    assert summary.verdicts[2] == {"correct": 1}
+    assert summary.present_in[3] == 0
+    assert summary.pairs_merged_in == {0: 0, 1: 0, 2: 1, 3: 0}
+    assert summary.with_invented_concepts[2] > 0
+
+
+def test_the_order_of_runs_does_not_matter():
+    second = SECOND + "b:Muscle a owl:Class ."
+    inputs = _graph(FIRST), _graph(second)
+    pairs = [(A + "Lung", B + "Lung")]
+    added = "a:Lung rdfs:subClassOf b:Muscle . b:Lung rdfs:subClassOf b:Muscle ."
+    apart = Comparison(*inputs, _graph(FIRST + second + added), pairs, {})
+    added = "m:Lung rdfs:subClassOf b:Muscle . b:Muscle a owl:Class ."
+    merged = Comparison(*inputs, _graph(MERGED + added), pairs, ENTITY_MAP)
+
+    one, other = summarise([merged, apart], []), summarise([apart, merged], [])
+    assert one == other
+    assert one[0].present_in == {1: 0, 2: 1}
+
+
+def test_calls_without_an_answer_are_counted(tmp_path):
+    assert failed_calls(tmp_path) == 0
+    lines = [{"request_sha256": "1", "answer": None}, {"request_sha256": "2", "answer": {"x": "one\u2028two"}}]
+    text = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
+    (tmp_path / "answers.jsonl").write_text(text, encoding="utf-8")
+    assert failed_calls(tmp_path) == 1

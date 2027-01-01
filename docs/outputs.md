@@ -76,6 +76,14 @@ inputs, reversed, between siblings, random). They can then be checked by:
 
 Read the results next to the controls: they show how often the judge itself is right.
 
+### Are the right pairs merged, and does a run repeat?
+`tests/new_knowledge.py --reference reference.rdf` adds precision, recall and F of the
+merged pairs, read from the merged ontology, so the same way for every tool.
+
+`tests/repeatability.py --runs turn1 … turn5` shows in how many runs each new relation
+holds and each given pair is merged. With the verdicts of a judge it also shows whether
+relations that come back are correct more often.
+
 `tests/check_consistency.py` runs the ELK reasoner and lists classes that contradict
 themselves, for the inputs and for the merged ontology.
 
