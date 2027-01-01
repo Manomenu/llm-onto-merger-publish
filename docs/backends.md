@@ -55,9 +55,7 @@ timeout, configurable via an environment variable:
 LLM_REQUEST_TIMEOUT=600   # seconds (default 600)
 ```
 
-Without this, every call would time out and **silently fall back** to a
-deterministic merge (union + pair collapse), quietly invalidating a run. The
-fallback is logged as a `WARNING`, and `cost_stats.json` would show `call_count: 0`.
+Without this, calls time out and the run stops after the repeated ones fail too.
 
 ## Parallelism
 

@@ -12,9 +12,8 @@ from ..settings import settings
 
 # Reasoning models (e.g. gpt-oss-20b) served via a self-hosted OpenAI-compatible
 # endpoint (vLLM) can take far longer than the OpenAI client's short default
-# timeout — especially cold or under load. Without a generous timeout every call
-# raises and silently falls back to a deterministic merge, quietly invalidating a
-# run. Override via the LLM_REQUEST_TIMEOUT env var (seconds).
+# timeout — especially cold or under load. Without a generous timeout calls keep
+# failing and the run stops. Override via the LLM_REQUEST_TIMEOUT env var (seconds).
 _LLM_REQUEST_TIMEOUT = float(os.environ.get("LLM_REQUEST_TIMEOUT", "600"))
 
 _RDF_NS = str(RDF)

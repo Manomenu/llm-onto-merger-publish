@@ -1,6 +1,10 @@
+import asyncio
 import hashlib
 import os
+import random
+from pathlib import Path
 
+from openai import APIStatusError
 from pydantic import BaseModel
 from rdflib import OWL, Graph, URIRef
 
@@ -27,7 +31,10 @@ class MergedOntology(BaseModel):
     Was_Alignment_Applied: bool
 
 
-_CALL_ATTEMPTS = 3
+# Seconds to wait before each repeated call when the provider does not say how long.
+# Doubling is what OpenRouter's documentation asks for; where it ends, after about 10
+# minutes, is our choice: it changes when a dead run stops, never a result.
+_RETRY_WAITS = (10, 20, 40, 80, 160, 320)
 
 _MERGED_ONTOLOGY_SCHEMA = MergedOntology.model_json_schema()
 
@@ -119,19 +126,46 @@ class SavedAnswer(BaseModel):
     """One LLM answer, stored so that a run can be repeated without the LLM."""
 
     request_sha256: str
-    answer: MergedOntology | None  # None: the call failed or its answer did not parse
+    answer: MergedOntology | None  # None: the answer did not parse
+
+
+def _retry_wait(exc: Exception | None, default: int) -> float | None:
+    """Seconds to wait before repeating the call that raised *exc*; None: do not repeat.
+
+    A spent or refused key does not recover by waiting.  OpenRouter marks the 402 that
+    does, too many calls in flight, with a Retry-After header.
+    """
+    while exc is not None and not isinstance(exc, APIStatusError):
+        exc = exc.__cause__ or exc.__context__
+    try:
+        asked = float(exc.response.headers["Retry-After"]) if exc else 0.0
+    except (KeyError, ValueError):
+        asked = 0.0
+    if exc is not None and exc.status_code in (401, 402, 403) and not asked:
+        return None
+    return max(asked, default) * random.uniform(1, 1.25)  # not all calls at one moment
+
+
+class UnansweredRequestError(RuntimeError):
+    """A call kept failing.  Merging the pair without the LLM would look like its decision."""
 
 
 class MergeEnvironmentsModule:
     def __init__(
-        self, agent, model: str | None = None, saved_answers: list[SavedAnswer] | None = None
+        self,
+        agent,
+        model: str | None = None,
+        saved_answers: list[SavedAnswer] | None = None,
+        answers_path: Path | None = None,
     ) -> None:
-        """With *saved_answers* no LLM is called: each request takes its stored answer."""
+        """A request with a saved answer takes it; any other goes to *agent*.
+
+        Each new answer is appended to *answers_path* at once, so a run that stops
+        keeps what it has already paid for.
+        """
         self._agent = agent
-        self._saved = (
-            None if saved_answers is None else {a.request_sha256: a for a in saved_answers}
-        )
-        self.answers: list[SavedAnswer] = []
+        self._saved = {a.request_sha256: a for a in saved_answers or []}
+        self._answers_path = answers_path
         self._instruction_len = len(agent.default_options.get("instructions") or "") if agent else 0
         self.cost_tracker = CostTracker(model)
 
@@ -154,11 +188,19 @@ class MergeEnvironmentsModule:
         )
 
         sha = hashlib.sha256(request.encode()).hexdigest()
-        if self._saved is not None:
+        if sha in self._saved:
             merged, failure = self._saved[sha].answer, ValueError("failed in the saved run")
+        elif self._agent is None:
+            raise KeyError(
+                f"environment {idx}: no saved answer for this prompt; the inputs, "
+                "alignment, options or instruction differ from the saved run"
+            )
         else:
             merged, failure = await self._ask(request, idx)
-        self.answers.append(SavedAnswer(request_sha256=sha, answer=merged))
+            if self._answers_path is not None:
+                answer = SavedAnswer(request_sha256=sha, answer=merged)
+                with self._answers_path.open("a", encoding="utf-8") as file:
+                    file.write(answer.model_dump_json() + "\n")
         if merged is None:
             return self._fallback_merge(merge_environment, idx, failure)
 
@@ -190,11 +232,11 @@ class MergeEnvironmentsModule:
     async def _ask(self, request: str, idx: int) -> tuple[MergedOntology | None, Exception | None]:
         """Ask the LLM.  Returns (answer, None) or (None, what went wrong).
 
-        A failed call (no connection, a cut response) says nothing about the model and
-        is repeated.  An answer that breaks the schema despite structured output is the
-        model's failure and is not.
+        A failed call (no connection, a refusal, a cut response) says nothing about the
+        model: it is repeated, and when it keeps failing the run stops.  An answer that
+        breaks the schema despite structured output is the model's failure and is kept.
         """
-        for attempt in range(1, _CALL_ATTEMPTS + 1):
+        for call, default_wait in enumerate((*_RETRY_WAITS, None), start=1):
             try:
                 response = await self._agent.run(
                     request,
@@ -202,10 +244,15 @@ class MergeEnvironmentsModule:
                 )
                 break
             except Exception as exc:
-                failure = exc
-                log.warning("env %d: call %d/%d failed: %s", idx, attempt, _CALL_ATTEMPTS, exc)
-        else:
-            return None, failure
+                wait = None if default_wait is None else _retry_wait(exc, default_wait)
+                if wait is None:
+                    raise UnansweredRequestError(
+                        f"environment {idx}: the LLM did not answer "
+                        f"(calls: {call}), last error: {exc}. The answers "
+                        "received so far are saved; repeat the command with --resume."
+                    ) from exc
+                log.warning("env %d: call failed, next in %.0f s: %s", idx, wait, exc)
+                await asyncio.sleep(wait)
 
         # Tokens are consumed (and billed) as soon as the call above succeeds,
         # regardless of whether the response body parses cleanly below.

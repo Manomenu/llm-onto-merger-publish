@@ -23,6 +23,7 @@ class LoadedArguments(BaseModel):
     model: str | None = None
     run_nonce: str | None = None
     replay: str | None = None
+    resume: bool = False
 
 
 def load_arguments() -> LoadedArguments:
@@ -107,6 +108,15 @@ def load_arguments() -> LoadedArguments:
             "--max-env-chars: use its LLM answers instead of calling the LLM."
         ),
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "Continue a run that stopped: keep the answers in answers.jsonl of the "
+            "output directory and ask the LLM only for the missing ones. Repeat the "
+            "other options unchanged."
+        ),
+    )
     args = parser.parse_args()
 
     # Validation
@@ -132,6 +142,11 @@ def load_arguments() -> LoadedArguments:
     else:
         output_dir = "tests/outputs"
 
+    if args.resume and args.replay:
+        parser.error("--resume calls the LLM and --replay does not: use one of them")
+    if args.resume and not (Path(output_dir) / "answers.jsonl").is_file():
+        parser.error(f"--resume found no answers.jsonl in {output_dir}")
+
     parallel_llm_request_count = (
         args.parallel_llm_request_count
         if args.parallel_llm_request_count is not None
@@ -149,6 +164,7 @@ def load_arguments() -> LoadedArguments:
         model=args.model,
         run_nonce=args.run_nonce,
         replay=args.replay,
+        resume=args.resume,
     )
     log.info(
         "Arguments loaded | base: %s | candidate: %s | alignment_tool: %s"
