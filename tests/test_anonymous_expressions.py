@@ -211,3 +211,77 @@ def test_property_keeps_its_id_when_the_label_cannot_be_a_predicate(tmp_path):
 
     onto.serialize(format="xml")
     assert (URIRef(A + "P1"), RDF.type, OWL.ObjectProperty) in onto
+
+
+def _restrictions(g: Graph) -> set:
+    return {
+        (_local(s), _local(g.value(o, OWL.onProperty)), _local(g.value(o, OWL.someValuesFrom)))
+        for s, o in g.subject_objects(RDFS.subClassOf)
+        if isinstance(o, BNode) and (o, OWL.someValuesFrom, None) in g
+    }
+
+
+def _add_restriction(label, entity, filler, separate=False, prop="reviewedBy"):
+    """An answer that also says: *entity* is a subclass of 'prop some filler'."""
+    def edit(entities, ns_to_code):
+        a, b, owl = ns_to_code[A], ns_to_code[B], ns_to_code[str(OWL)]
+        rdf, rdfs = ns_to_code[str(RDF)], ns_to_code[str(RDFS)]
+        content = [
+            (f"{rdf}::type", f"{owl}::Restriction"),
+            (f"{owl}::onProperty", f"{b}::{prop}"),
+            (f"{owl}::someValuesFrom", f"{b}::{filler}"),
+        ]
+        text = "" if separate else f" [{'; '.join(' '.join(part) for part in content)}]"
+        for e in entities:
+            if e.uri == f"{a}::{entity}":
+                e.tuples.append((e.uri, f"{rdfs}::subClassOf", label + text))
+        if separate:
+            entities.append(Entity(uri=label, tuples=[(label, *part) for part in content]))
+        return entities
+
+    return edit
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_new_restriction_from_the_llm_is_added(tmp_path, separate):
+    union, merged = _merge(tmp_path, _add_restriction("_:e99", "Author", "Document", separate))
+
+    assert _restrictions(merged) - _restrictions(union) == {("Author", "reviewedBy", "Document")}
+
+
+@pytest.mark.parametrize("entity, filler, prop", [
+    ("Author", "Invented", "reviewedBy"),  # nothing describes the filler
+    ("Author", "Document", "Paper"),  # a class of the other ontology is no property
+])
+def test_meaningless_new_restriction_is_dropped(tmp_path, entity, filler, prop):
+    def edit(entities, ns_to_code):
+        code = {"Paper": A}.get(prop, B)
+        entities = _add_restriction("_:e99", entity, filler, prop=prop)(entities, ns_to_code)
+        return [
+            e.model_copy(update={"tuples": [
+                (s, p, o.replace(f"{ns_to_code[B]}::{prop}", f"{ns_to_code[code]}::{prop}"))
+                for s, p, o in e.tuples
+            ]}) for e in entities
+        ]
+
+    union, merged = _merge(tmp_path, edit)
+
+    assert _restrictions(merged) == _restrictions(union)
+
+
+def test_label_the_llm_did_not_see_is_a_new_restriction(tmp_path):
+    """Neighbours that do not fit in the prompt also have labelled expressions."""
+    neighbour = """a:Novelist a owl:Class ; rdfs:subClassOf a:Author ,
+      [ a owl:Restriction ; owl:onProperty a:writtenBy ; owl:someValuesFrom a:Topic ] ."""
+    onto_1, onto_2 = (
+        create_ontology(p)[0] for p in _write(tmp_path, FIRST + neighbour, SECOND)
+    )
+    envs, _, _, code_to_ns, ns_to_code = _environments(onto_1, onto_2, max_chars=1)
+    env = next(env for env in envs if URIRef(A + "Author") in env.described)
+    prompt = env.to_string()[0]
+    assert "_:e" not in prompt.partition("[Ontology_1]:")[2]
+
+    answer = _add_restriction("_:e1", "Author", "Document")(_answer(prompt), ns_to_code)
+    graph, _ = entities_to_graph(answer, code_to_ns, env.expressions(), env.literals())
+
+    assert _restrictions(graph) == {("Author", "reviewedBy", "Document")}

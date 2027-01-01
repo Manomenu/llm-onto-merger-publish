@@ -1,4 +1,5 @@
 import itertools
+import re
 import string
 from collections import deque
 
@@ -158,9 +159,15 @@ class MergeEnvironment:
         return self._max_chars * 2 // 3 - self._interior_chars()
 
     def expressions(self) -> dict[str, tuple[BNode, Graph]]:
-        """Label → (node, body) of every anonymous expression rendered so far."""
+        """Label → (node, body) of every anonymous expression in the prompt.  Labels of the
+        neighbours' expressions that did not fit are left out: the LLM has not seen them."""
+        # The preamble's example has a label too, so only the data after it counts.
+        data = self.to_string()[0].partition("[Ontology_1]:")[2]
+        shown = set(re.findall(r"_:e\d+", data))
         result = {}
         for node, label in self._labels.items():
+            if label not in shown:
+                continue
             body = Graph()
             for graph in (self.onto_1, self.onto_2, self.border1_graph, self.border2_graph):
                 graph.cbd(node, target_graph=body)

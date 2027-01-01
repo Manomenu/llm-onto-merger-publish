@@ -382,3 +382,16 @@ def test_expression_parts_stay_inside_expressions(tmp_path):
     assert not {OWL.onProperty, OWL.someValuesFrom, OWL.Class} & set(result.ontology.predicates(left_lung))
     (restriction,) = result.ontology.subjects(RDF.type, OWL.Restriction)
     assert (URIRef(A + "Lobe"), RDFS.subClassOf, restriction) in result.ontology
+
+
+def test_relation_between_a_rejected_pair_wins_over_a_contradicting_one(tmp_path):
+    """Alone each new relation is fine; together they put Body_Part under disjoint classes."""
+    _, result = _integrate(
+        tmp_path, accepted=False, pairs=[("Organ", "Body_Part")],
+        # "Aaa" sorts first, so without the rule its relation would stay.
+        first="a:Organ a owl:Class . a:Aaa a owl:Class ; owl:disjointWith a:Organ .",
+        change="b:Body_Part rdfs:subClassOf a:Aaa , a:Organ .",
+    )
+
+    parents = set(result.ontology.objects(URIRef(B + "Body_Part"), RDFS.subClassOf))
+    assert parents == {URIRef(A + "Organ")}

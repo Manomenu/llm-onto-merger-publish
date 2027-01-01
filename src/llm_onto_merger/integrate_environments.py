@@ -296,7 +296,7 @@ def integrate_environments(
 
     def renamed(env_idx: int | None, triple):
         s, p, o = triple
-        return rename(env_idx, s), rename(env_idx, p, True), rename(env_idx, o)
+        return rename(env_idx, s), rename(env_idx, p, True), rename(env_idx, o, p == OWL.onProperty)
 
     source_renamed = Graph()
     for triple in source:
@@ -321,15 +321,24 @@ def integrate_environments(
             if others and (p in (RDFS.comment, RDFS.label, RDF.type) or isinstance(o, Literal)):
                 continue
             triple = renamed(i, triple)
-            if triple in source_renamed or isinstance(triple[0], BNode):
+            if triple in source_renamed:
                 result.add(triple)
             else:
                 new[triple] = None
 
-    kept, report = clean_new_triples(source_renamed, list(new))
+    # Of two new relations that contradict each other the first one stays.  The answer about
+    # a rejected pair is about that pair, so what it says between the two goes first.
+    apart = {
+        frozenset(rename(None, URIRef(uri)) for uri in (al.entity1, al.entity2))
+        for env, is_accepted in zip(environments, accepted) if not is_accepted
+        for al in env.alignments
+    }
+    ordered = sorted(new, key=lambda t: frozenset((t[0], t[2])) not in apart)
+    kept, report = clean_new_triples(source_renamed, ordered)
     for triple in kept:
         result.add(triple)
-    for p in {t[1] for t in kept if t[1] not in known and not is_vocabulary(t[1])}:
+    used = {t[1] for t in kept} | {o for _, p, o in kept if p == OWL.onProperty}
+    for p in {p for p in used - known if not is_vocabulary(p)}:
         if not any(result.objects(p, RDF.type)):
             text = all(isinstance(o, Literal) for o in result.objects(None, p))
             result.add((p, RDF.type, OWL.AnnotationProperty if text else OWL.ObjectProperty))
